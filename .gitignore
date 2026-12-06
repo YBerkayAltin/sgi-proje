@@ -1,0 +1,17 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.venv-gpu/
+.venv-rapid/
+.ocr-models/
+*.pyc
+*.log
+*.jsonl
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.docx
+*.pdf
+.env
+.env.*
