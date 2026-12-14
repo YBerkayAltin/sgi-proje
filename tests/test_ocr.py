@@ -220,9 +220,10 @@ def test_worker_keeps_result_with_original_frame_and_drops_busy_request(frame, m
 
     monkeypatch.setattr("ocr_worker.ProcessPoolExecutor", lambda **_: ThreadPoolExecutor(max_workers=1))
     monkeypatch.setattr("ocr_worker._engine", OcrEngine(loader=lambda: predict))
+    started = 50.0
+    monkeypatch.setattr("ocr_worker.perf_counter", lambda: started)
     worker = OcrWorker(OcrConfig())
     try:
-        started = perf_counter()
         assert worker.submit(8, started, frame)
         frame[:] = 255
         assert not worker.submit(9, started + 0.04, frame)
