@@ -19,7 +19,7 @@ from sensitive import SensitiveResult, analyze_sensitive
 from sensitive_rules import Status
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None, *, gui_default: bool = False) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SensitiveScreenGuard yerel ekran analizi")
     parser.add_argument("--list-monitors", action="store_true", help="Monitör numaralarını göster.")
     parser.add_argument("--monitor", type=int, default=DEFAULTS.monitor,
@@ -29,7 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--preview-monitor", type=int, help="Önizleme monitörünün numarası.")
     parser.add_argument("--preview-position", type=int, nargs=2, metavar=("X", "Y"),
                         help="Önizlemenin masaüstündeki piksel konumu.")
-    parser.add_argument("--fps", type=int, default=DEFAULTS.target_fps, help="Hedef FPS.")
+    parser.add_argument("--fps", type=int, default=argparse.SUPPRESS, help="Hedef FPS.")
     parser.add_argument("--threshold", type=int, default=DEFAULTS.detection.pixel_threshold,
                         help="Piksel farkı eşiği (0-255).")
     parser.add_argument("--min-area", type=int, default=DEFAULTS.detection.min_area,
@@ -47,16 +47,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ocr-padding", type=int, default=OCR_DEFAULTS.padding,
                         help="Bölgesel OCR için piksel cinsinden bağlam payı.")
     parser.add_argument("--sensitive", action="store_true", help="OCR ve hassas bölge önizlemesini aç.")
-    parser.add_argument("--sensitive-padding", type=int, default=SENSITIVE_DEFAULTS.padding,
+    parser.add_argument("--sensitive-padding", type=int, default=argparse.SUPPRESS,
                         help="Hassas bölge kutusuna eklenecek piksel payı.")
     parser.add_argument("--masked", action="store_true", help="Otomatik maskeleme önizlemesini aç.")
-    parser.add_argument("--gui", action="store_true", help="Kontrol ve paylaşılabilir görüntü pencerelerini aç.")
-    parser.add_argument("--full-ocr", action="store_true", help="GUI'de her iş için tam OCR kullan.")
+    parser.add_argument("--gui", action="store_true", default=gui_default,
+                        help="Kontrol ve paylaşılabilir görüntü pencerelerini aç.")
+    parser.add_argument("--full-ocr", action="store_true", default=argparse.SUPPRESS,
+                        help="GUI'de her iş için tam OCR kullan.")
     parser.add_argument("--full-interval", type=float, default=30, help="GUI tam tarama aralığı (saniye).")
     parser.add_argument("--max-ocr-regions", type=int, default=8, help="GUI OCR bölgesi üst sınırı.")
     parser.add_argument("--max-ocr-area", type=float, default=0.40, help="GUI bölgesel OCR alan oranı üst sınırı.")
-    parser.add_argument("--mask-invalid", action="store_true", help="Geçersiz adayları da maskele.")
-    args = parser.parse_args()
+    parser.add_argument("--mask-invalid", action="store_true", default=argparse.SUPPRESS,
+                        help="Geçersiz adayları da maskele.")
+    args = parser.parse_args(argv)
+    profile_defaults = {"fps": DEFAULTS.target_fps, "sensitive_padding": SENSITIVE_DEFAULTS.padding,
+                        "full_ocr": False, "mask_invalid": False}
+    args.explicit_profile_options = frozenset(profile_defaults.keys() & vars(args).keys())
+    for name, default in profile_defaults.items():
+        vars(args).setdefault(name, default)
     if args.frames is not None and args.frames < 1:
         parser.error("--frames pozitif olmalı.")
     if args.sensitive:
@@ -70,6 +78,13 @@ def parse_args() -> argparse.Namespace:
     if args.mask_invalid and not (args.masked or args.gui):
         parser.error("--mask-invalid için --masked veya --gui gerekli.")
     return args
+
+
+def app_config(args: argparse.Namespace) -> AppConfig:
+    return AppConfig(args.fps, args.monitor, replace(
+        DEFAULTS.detection, pixel_threshold=args.threshold, min_area=args.min_area,
+        kernel_size=args.kernel_size, analysis_scale=args.scale,
+    ))
 
 
 def report_ocr(scan: Scan) -> None:
@@ -300,10 +315,7 @@ def run_capture(desktop: MSS, config: AppConfig, args: argparse.Namespace) -> No
 def main() -> int:
     args = parse_args()
     try:
-        config = AppConfig(args.fps, args.monitor, replace(
-            DEFAULTS.detection, pixel_threshold=args.threshold, min_area=args.min_area,
-            kernel_size=args.kernel_size, analysis_scale=args.scale,
-        ))
+        config = app_config(args)
         if args.gui:
             from gui import run_gui
 

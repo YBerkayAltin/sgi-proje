@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, 
 
 from capture import select_monitor
 from capture_session import CaptureSession, SourceChoice, resolve_source, share_overlaps
-from config import SENSITIVE_DEFAULTS, AppConfig, OcrConfig
+from config import DEFAULTS, SENSITIVE_DEFAULTS, AppConfig, OcrConfig
 from gui_style import CATEGORY_LABELS, PROFILES, control_style
 from gui_tools import PANIC_KEYS, PANIC_KEY_CHOICES, MaskPreview, PanicShortcut, RegionPicker, physical_box, qt_screen
 from masking import DEFAULT_MASKED_STATUSES, MaskPolicy
@@ -94,7 +94,7 @@ class ControlWindow(QWidget):
     def __init__(self, session: CaptureSession, choices: list[tuple[str, SourceChoice]], selected: int,
                  *, regional_enabled: bool = True, motion_enabled: bool = False, settings: QSettings | None = None,
                  mask_padding: int = SENSITIVE_DEFAULTS.padding, mask_invalid: bool = False, target_fps: int = 30,
-                 initial_profile: str = "custom"):
+                 initial_profile: str = "custom", startup_overrides: dict[str, int | bool] | None = None):
         super().__init__()
         self.setObjectName("control")
         self.setWindowTitle(CONTROL_TITLE)
@@ -105,6 +105,7 @@ class ControlWindow(QWidget):
         self.initial_profile = initial_profile
         self._active_profile = initial_profile
         self._profiles = {}
+        self._startup_overrides = dict(startup_overrides or {})
         self.defaults = regional_enabled, motion_enabled
         self.mask_defaults = mask_padding, mask_invalid, target_fps
         self.share = ShareWindow()
@@ -180,13 +181,13 @@ class ControlWindow(QWidget):
         self.preview_enabled = QCheckBox("Canlı önizlemeyi göster")
         self.preview_enabled.setChecked(True)
         self.mask_padding = QSpinBox()
-        self.mask_padding.setRange(0, max(400, mask_padding))
+        self.mask_padding.setRange(0, max(400, mask_padding, self._startup_overrides.get("analysis/maskPadding", 0)))
         self.mask_padding.setSuffix(" px")
         self.mask_padding.setValue(mask_padding)
         self.mask_invalid = QCheckBox("Doğrulama kontrolünü geçemeyen tespitleri de maskele")
         self.mask_invalid.setChecked(mask_invalid)
         self.target_fps = QSpinBox()
-        self.target_fps.setRange(1, max(120, target_fps))
+        self.target_fps.setRange(1, max(120, target_fps, self._startup_overrides.get("analysis/targetFps", 0)))
         self.target_fps.setValue(target_fps)
         self.preview = MaskPreview()
         self.preview.setMinimumHeight(190)
@@ -606,12 +607,20 @@ class ControlWindow(QWidget):
                     prefix = ""
                 defaults = {name: prefs.value(prefix + name, value, type(value)) for name, value in defaults.items()}
             self._profiles[key] = defaults
-        self._apply_profile(profile, self._profiles[profile])
+        self._apply_profile(profile, {**self._profiles[profile], **self._startup_overrides})
+
+    def _remember_active_profile(self):
+        values = self._profile_values()
+        previous = self._profiles[self._active_profile]
+        for name, value in self._startup_overrides.items():
+            if values[name] == value:
+                values[name] = previous[name]
+        self._profiles[self._active_profile] = values
 
     def _save_settings(self):
         if self.settings is None:
             return
-        self._profiles[self._active_profile] = self._profile_values()
+        self._remember_active_profile()
         values = {
             "ui/theme": self.theme.currentData(), "ui/size": self.size(), "ui/preview": self.preview_enabled.isChecked(),
             "ui/panicShortcut": self.shortcut_keys.currentText(), "protection/profile": self._active_profile,
@@ -626,12 +635,14 @@ class ControlWindow(QWidget):
     def _reset_active_profile(self):
         if self._active_profile not in PROFILES:
             return
+        self._startup_overrides.clear()
         defaults = self._profile_defaults(self._active_profile)
         self._profiles[self._active_profile] = defaults
         self._apply_profile(self._active_profile, defaults)
         self.refresh()
 
     def _restore_defaults(self):
+        self._startup_overrides.clear()
         self._profiles = {key: self._profile_defaults(key) for key in ("custom", *PROFILES)}
         self._apply_profile(self.initial_profile, self._profiles[self.initial_profile])
         self.theme.setCurrentIndex(0)
@@ -644,7 +655,8 @@ class ControlWindow(QWidget):
     def _profile_changed(self, index):
         profile = self.profile.itemData(index)
         if profile in self._profiles and profile != self._active_profile:
-            self._profiles[self._active_profile] = self._profile_values()
+            self._remember_active_profile()
+            self._startup_overrides.clear()
             self._apply_profile(profile, self._profiles[profile])
             self.refresh()
 
@@ -1209,12 +1221,23 @@ def run_gui(config: AppConfig, args: Namespace) -> int:
     regional = RegionalConfig(ocr.padding, args.full_interval, args.max_ocr_regions, args.max_ocr_area,
                               config.detection.kernel_size, enabled=not args.full_ocr)
     initial_profile = "performance" if regional.enabled and gpu_python() and find_spec("dxcam") else "custom"
+    options = getattr(args, "explicit_profile_options", ())
+    override_values = {
+        "full_ocr": ("analysis/regional", regional.enabled),
+        "sensitive_padding": ("analysis/maskPadding", args.sensitive_padding),
+        "mask_invalid": ("analysis/maskInvalid", args.mask_invalid),
+        "fps": ("analysis/targetFps", args.fps),
+    }
+    startup_overrides = dict(override_values[name] for name in options)
     session = CaptureSession(config.target_fps, ocr, MaskPolicy(statuses, args.sensitive_padding), regional, prewarm=True)
     try:
-        control = ControlWindow(session, choices, selected_index, regional_enabled=regional.enabled,
+        control = ControlWindow(session, choices, selected_index,
+                                regional_enabled=regional.enabled if "full_ocr" not in options else True,
                                 motion_enabled=regional.motion, settings=QSettings("SensitiveScreenGuard", "Desktop"),
-                                mask_padding=args.sensitive_padding, mask_invalid=args.mask_invalid,
-                                target_fps=config.target_fps, initial_profile=initial_profile)
+                                mask_padding=SENSITIVE_DEFAULTS.padding if "sensitive_padding" in options else args.sensitive_padding,
+                                mask_invalid=args.mask_invalid and "mask_invalid" not in options,
+                                target_fps=DEFAULTS.target_fps if "fps" in options else config.target_fps,
+                                initial_profile=initial_profile, startup_overrides=startup_overrides)
         control.show()
         return app.exec()
     finally:

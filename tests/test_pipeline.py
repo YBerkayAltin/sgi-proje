@@ -7,8 +7,25 @@ import numpy as np
 import pytest
 
 from capture import capture_bgr, capture_region, select_monitor
+from main import app_config, parse_args
 from metrics import FpsMeter, FrameMetrics
 from preview import show_preview
+
+
+def test_gui_cli_profile_options_distinguish_explicit_values_from_defaults():
+    defaults = parse_args(["--gui"])
+    explicit = parse_args(["--gui", "--full-ocr", "--mask-invalid", f"--fps={defaults.fps}",
+                           "--sensitive-padding", str(defaults.sensitive_padding)])
+
+    assert defaults.explicit_profile_options == frozenset()
+    assert explicit.explicit_profile_options == {"full_ocr", "mask_invalid", "fps", "sensitive_padding"}
+    assert explicit.full_ocr and explicit.mask_invalid
+    assert explicit.fps == defaults.fps and explicit.sensitive_padding == defaults.sensitive_padding
+
+    launcher_args = parse_args(["--mask-invalid", "--fps=24", "--monitor=2", "--kernel-size=5"], gui_default=True)
+    launcher_config = app_config(launcher_args)
+    assert launcher_args.gui and launcher_args.mask_invalid
+    assert (launcher_config.target_fps, launcher_config.monitor, launcher_config.detection.kernel_size) == (24, 2, 5)
 
 PRIMARY = {"left": 0, "top": 0, "width": 1200, "height": 800}
 SECONDARY = {"left": -900, "top": -200, "width": 900, "height": 600}

@@ -416,6 +416,33 @@ def test_closing_while_worker_is_active_keeps_qt_responsive_and_then_exits(contr
     assert not window.isVisible() and session.exits == 1
 
 
+def test_startup_options_override_saved_profile_without_overwriting_preferences(qt, tmp_path):
+    settings = QSettings(str(tmp_path / "startup.ini"), QSettings.Format.IniFormat)
+    settings.setValue("protection/profile", "custom")
+    saved = {"engines/capture": "mss", "analysis/regional": True, "analysis/maskInvalid": False,
+             "analysis/maskPadding": 32, "analysis/targetFps": 24}
+    for key, value in saved.items():
+        settings.setValue(f"profiles/custom/{key}", value)
+    overrides = {"analysis/regional": False, "analysis/maskInvalid": True,
+                 "analysis/maskPadding": 12, "analysis/targetFps": 30}
+    session = FakeSession()
+    window = ControlWindow(session, [("Ekran 1", SourceChoice(1, "test"))], 0,
+                           settings=settings, startup_overrides=overrides)
+    try:
+        assert window.ocr_mode.currentData() is False
+        assert session.mask_options == (12, True)
+        assert session.target_fps == 30
+        window.target_fps.setValue(45)
+    finally:
+        session.alive = False
+        window.close()
+
+    assert settings.value("profiles/custom/analysis/regional", type=bool) is True
+    assert settings.value("profiles/custom/analysis/maskInvalid", type=bool) is False
+    assert settings.value("profiles/custom/analysis/maskPadding", type=int) == 32
+    assert settings.value("profiles/custom/analysis/targetFps", type=int) == 45
+
+
 def test_stage14_profiles_and_settings_round_trip(qt, tmp_path):
     settings = QSettings(str(tmp_path / "user.ini"), QSettings.Format.IniFormat)
     choices = [("Ekran 1", SourceChoice(1, "a"))]
