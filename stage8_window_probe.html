@@ -1,0 +1,115 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SensitiveScreenGuard yerel paylaşım deneyi</title>
+<p>Pencere yakalama deneyi. İnceleme tarayıcı belleğinde çalışır.</p>
+<video muted playsinline></video>
+<script>
+const video = document.querySelector('video');
+const canvas = document.createElement('canvas');
+const context = canvas.getContext('2d', {willReadFrequently: true});
+let track, error;
+
+window.startCapture = () => {
+  error = null;
+  track?.stop();
+  track = null;
+  video.srcObject = null;
+  navigator.mediaDevices.getDisplayMedia({video: {displaySurface: 'window'}, audio: false}).then(stream => {
+    [track] = stream.getVideoTracks();
+    video.srcObject = stream;
+    video.play().catch(failure => { error = failure.name; });
+  }).catch(failure => { error = failure.name; });
+  return true;
+};
+
+window.inspectCapture = (source, boxes, sites = null, tolerateColorTransfer = false) => {
+  const {videoWidth: width, videoHeight: height} = video;
+  const state = track?.readyState ?? 'waiting';
+  const surface = track?.getSettings().displaySurface;
+  const cursor = track?.getSettings().cursor;
+  if (!width || !height || state !== 'live' || video.readyState < 2) return {state, surface, error};
+  canvas.width = width;
+  canvas.height = height;
+  context.drawImage(video, 0, 0);
+  const pixels = context.getImageData(0, 0, width, height).data;
+  const markers = [{x: 0, y: 0, n: 0}, {x: 0, y: 0, n: 0}];
+  const black = i => pixels[i] < 24 && pixels[i+1] < 24 && pixels[i+2] < 24;
+  let central = 0;
+  let dark = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = 4 * (width*y + x);
+      if (x > width/5 && x < width*4/5 && y > height/5 && y < height*4/5) {
+        central++;
+        dark += black(i);
+      }
+      const [r, g, b] = [pixels[i], pixels[i+1], pixels[i+2]];
+      const red = tolerateColorTransfer ? x < width/4 && y < height/3 && r > 120 && r > g+45 && r > b+45
+        : r > 220 && g < 90 && b < 90;
+      const green = tolerateColorTransfer ? x > 3*width/4 && y > 2*height/3 && g > 120 && g > r+45 && g > b+45
+        : g > 215 && r < 75 && b < 110;
+      const marker = red ? markers[0] : green ? markers[1] : null;
+      if (marker) {
+        marker.x += x;
+        marker.y += y;
+        marker.n++;
+      }
+    }
+  }
+  let fractions = [];
+  let maskDetails = [];
+  let glyphCoverage = [];
+  if (markers.every(marker => marker.n > 12)) {
+    const [left, right] = markers.map(({x, y, n}) => [x/n, y/n]);
+    const sx = (right[0]-left[0])/(source[0]-20);
+    const sy = (right[1]-left[1])/(source[1]-20);
+    const origin = [left[0]-9.5*sx, left[1]-9.5*sy];
+    fractions = boxes.map(([x, y, w, h]) => {
+      let hits = 0;
+      let count = 0;
+      let nonblack = 0;
+      let peak = 0;
+      let left = width, right = -1, top = height, bottom = -1;
+      for (let j = Math.ceil(origin[1] + y*sy); j < origin[1]+(y+h)*sy; j++) {
+        for (let k = Math.ceil(origin[0] + x*sx); k < origin[0]+(x+w)*sx; k++) {
+          if (j >= 0 && k >= 0 && j < height && k < width) {
+            const i = (j*width+k)*4;
+            const darkPixel = black(i);
+            hits += darkPixel;
+            if (sites && !darkPixel) {
+              nonblack++;
+              peak = Math.max(peak, pixels[i], pixels[i+1], pixels[i+2]);
+              left = Math.min(left, k); right = Math.max(right, k);
+              top = Math.min(top, j); bottom = Math.max(bottom, j);
+            }
+            count++;
+          }
+        }
+      }
+      if (sites) maskDetails.push({pixels: count, nonblack, peak,
+        outside_black: nonblack ? [(left-origin[0])/sx-x, (top-origin[1])/sy-y,
+          (right-origin[0])/sx-x, (bottom-origin[1])/sy-y] : null});
+      return count ? hits / count : 0;
+    });
+    if (sites) glyphCoverage = sites.map(points => {
+      let nonblack = 0;
+      let peak = 0;
+      const examples = [];
+      for (const [x, y] of points) {
+        const xx = Math.round(origin[0]+(x+.5)*sx-.5);
+        const yy = Math.round(origin[1]+(y+.5)*sy-.5);
+        const i = (yy*width+xx)*4;
+        if (!black(i)) {
+          nonblack++;
+          if (examples.length < 12) examples.push([x,y]);
+        }
+        peak = Math.max(peak, pixels[i], pixels[i+1], pixels[i+2]);
+      }
+      return {count: points.length, nonblack, peak, examples};
+    });
+  }
+  return {state, surface, cursor, error, dimensions: [width, height], center_black: dark/central,
+          markers: markers.map(marker => marker.n), mask_fractions: fractions, mask_details: maskDetails,
+          glyph_coverage: glyphCoverage};
+};
+</script>
