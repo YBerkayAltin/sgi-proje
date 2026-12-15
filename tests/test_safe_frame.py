@@ -228,6 +228,18 @@ def test_masking_cannot_approve_an_alias_of_the_raw_frame(manager, monkeypatch):
     assert not np.any(manager.output().image)
 
 
+@pytest.mark.parametrize("worker_owned", [False, True])
+def test_only_the_worker_owned_immutable_scan_is_reused_for_raw_coverage(manager, worker_owned):
+    begin(manager)
+    incoming = replace(scan(texts=(block("fake@example.invalid", PRIVATE),)), owns_image=worker_owned)
+    incoming.image.setflags(write=False)
+
+    assert manager.complete(incoming)
+    assert (manager.approved.raw is incoming.image) == worker_owned
+    assert not np.shares_memory(manager.output().image, incoming.image)
+    assert not np.any(manager.output().image[16:28, 18:39])
+
+
 def test_scaled_ocr_coordinates_are_masked_at_source_resolution():
     manager = SafeFrameManager(SOURCE, MaskPolicy(padding=0), ocr_scale=2)
     begin(manager)

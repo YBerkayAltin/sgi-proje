@@ -233,6 +233,7 @@ def test_worker_keeps_result_with_original_frame_and_drops_busy_request(frame, m
         completed = worker.poll(11, max(finished, started + 0.1) + 0.1)
 
         assert completed.frame_id == 8
+        assert completed.owns_image and not completed.image.flags.writeable
         assert not np.any(completed.image)
         assert completed.result.texts[0].polygon == polygon()
         assert completed.capture_fps == pytest.approx(20)

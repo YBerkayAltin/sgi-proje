@@ -36,6 +36,7 @@ class Scan:
     evidence_texts: tuple[OcrText, ...] = ()
     evidence_regions: tuple[Rectangle, ...] = ()
     evidence_ms: float = 0.0
+    owns_image: bool = False
 
 
 @dataclass(frozen=True)
@@ -336,8 +337,9 @@ class OcrWorker:
             self.last_capture, self.last_frame_id = captured, frame_id
         elapsed = self.last_capture - self.started
         fps = (self.last_frame_id - self.frame_id) / elapsed if elapsed > 0 else None
+        self.image.setflags(write=False)
         scan = Scan(reply.frame_id, self.image, self.regional, result, fps, reply.started_at, finished,
-                    reply.visual, reply.evidence_texts, reply.evidence_regions, reply.evidence_ms)
+                    reply.visual, reply.evidence_texts, reply.evidence_regions, reply.evidence_ms, owns_image=True)
         self.image = None
         return scan
 

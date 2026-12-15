@@ -1388,9 +1388,14 @@ class SafeFrameManager:
             masked.image.setflags(write=False)
             masking_done = perf_counter() if plan else None
             regional_cache = self.regional is not None and self.regional.enabled
-            raw = scan.image.copy() if regional_cache or protected else None
-            if raw is not None:
-                raw.setflags(write=False)
+            raw = None
+            if regional_cache or protected:
+                # The OCR worker has already made and sealed a private snapshot.
+                if scan.owns_image and scan.image.flags.owndata and not scan.image.flags.writeable:
+                    raw = scan.image
+                else:
+                    raw = scan.image.copy()
+                    raw.setflags(write=False)
         except Exception:
             self.fail("maskeleme")
             return False
