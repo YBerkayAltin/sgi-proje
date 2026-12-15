@@ -1251,6 +1251,7 @@ class SafeFrameManager:
         if findings.frame_id != pending.frame_id:
             self._reject()
             return False
+        current_findings = findings.findings
         if not clear_scene_return:
             findings = self._stable_protections(scan, findings, plan)
         protected = tuple(hit for hit in findings.findings if self.policy.accepts(hit))
@@ -1411,7 +1412,10 @@ class SafeFrameManager:
             full_at = self._cache.full_at if regions is not None and self._cache else published_at
             if clear_scene_return:
                 full_at = self._last_clear_scene[1].full_at
-            blocks = frozenset(id(span.block) for hit in protected for span in (*hit.sources, *hit.label_sources))
+            # Stable masks can retain older OCR objects while the cache contains the current scan.
+            protected_ids = {id(span.block) for hit in (*protected, *current_findings) if self.policy.accepts(hit)
+                             for span in (*hit.sources, *hit.label_sources)}
+            blocks = frozenset(id(text) for text in texts if id(text) in protected_ids)
             self._cache = Cache(texts, full_at, blocks)
         retained_ids = {id(hit) for hit in (*retained, *location_reused)}
         anchor_ids = {id(hit) for hit, _ in coverage_anchors}
