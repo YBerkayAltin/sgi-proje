@@ -15,6 +15,15 @@ def scan(*blocks, frame_id=7, size=(800, 600), padding=12, error=None):
     return analyze_sensitive(frame_id, OcrResult(blocks, error=error), size, SensitiveConfig(padding))
 
 
+def test_overlapping_api_label_repeats_first_character_of_value():
+    label = block("API_KEY: S", (146, 276, 134, 29))
+    value = block("Synthetic-Local-Stage1-Tab-C3", (265, 276, 388, 28))
+    hit, = scan(label, value).findings
+    assert hit.category == Category.API_KEY and hit.source_bounds == value.bounds
+    assert hit.value == value.text
+    assert not scan(label, block(value.text, (300, 276, 388, 28))).findings
+
+
 @pytest.mark.parametrize(("category", "text", "expected"), [
     (Category.TCKN, TCKN_SAMPLE, Status.VERIFIED),
     (Category.TCKN, "TCKN: 12345678951", Status.INVALID),

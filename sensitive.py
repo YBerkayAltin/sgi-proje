@@ -15,6 +15,7 @@ from sensitive_rules import API_ASSIGNMENT_LABEL, KEY_VALUE, Category, Match, St
 
 INPUT_FIELD = "input-field"
 VISUAL_MODEL = "visual-model"
+YOLO_MODEL = "yolo-model"
 
 if TYPE_CHECKING:
     from change_detection import Rectangle
@@ -280,6 +281,15 @@ def text_windows(blocks: Sequence[OcrText]) -> Iterator[TextWindow]:
         for run in row:
             single = build_window(run)
             yield single
+            # Some OCR boxes overlap by one character: "API_KEY: S" + "Synthetic...".
+            # Keep original offsets so the entire second box is protected.
+            for left, right in zip(run, run[1:]):
+                label, value = left.text.strip(), right.text.strip()
+                if (label and value.startswith(label[-1]) and KEY_VALUE.fullmatch(value)
+                        and API_ASSIGNMENT_LABEL.fullmatch(label[:-1].rstrip())
+                        and intersection_area(left.bounds, right.bounds)):
+                    pair = build_window((left, right))
+                    yield replace(pair, text=label[:-1] + "  " + value)
             if index + 1 < len(rows):
                 for next_run in rows[index + 1]:
                     if nearby(run, next_run):

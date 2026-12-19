@@ -146,7 +146,7 @@ def main():
             scenes = [("screenleak", scene) for scene in screen_scenes(ROOT)]
         else:
             scenes = [("synthetic", scene) for scene in typography("eval")]
-        result = {"ocr": run("gpu", scenes), "hybrid": run("gpu", scenes, visual=True)}
+        result = {"ocr": run("gpu", scenes)}
         print(json.dumps(result, indent=2))
         return
     stage11 = (("synthetic", canvas(next(new_scenes("eval")), (1280,720))),
@@ -159,18 +159,16 @@ def main():
         failed = {"det_0065_slack", "det_01090_cursor", "det_01979_outlook", "det_01239_terminal", "det_00075_slack"}
         if (ROOT / SCREEN_ANNOTATIONS).is_file():
             scenes += [("screenleak", scene) for scene in screen_scenes(ROOT) if scene.name in failed]
-        worker = OcrWorker(OcrConfig(device="gpu", visual=True))
+        worker = OcrWorker(OcrConfig(device="gpu"))
         cache = {}
         try:
             worker.prepare()
             poll(worker, 0, timeout=RAPID_WARMUP_TIMEOUT+5)
             if worker.device != "gpu" or worker.fallback:
                 raise RuntimeError("PaddleOCR GPU başlatılamadı.")
-            result = {name: list(evaluate(worker, scenes, visual=visual, fields=fields, scan_cache=cache))
-                      for name, visual, fields in (("ocr", False, False), ("hybrid", True, False),
-                                                   ("hybrid_fields", True, True))}
-            result["summary"] = {name: summarize_evaluations(result[name])
-                                 for name in ("ocr", "hybrid", "hybrid_fields")}
+            result = {name: list(evaluate(worker, scenes, visual=False, fields=fields, scan_cache=cache))
+                      for name, fields in (("ocr", False), ("ocr_fields", True))}
+            result["summary"] = {name: summarize_evaluations(rows) for name, rows in result.items()}
             print(json.dumps(result, indent=2))
         finally:
             worker.close()
@@ -181,8 +179,8 @@ def main():
         external = list(screen_scenes(ROOT))
         scenes.extend(("screenleak", s) for s in ([s for s in external if s.gold][:5]
                                                 + [s for s in external if not s.gold][:1]))
-    print(json.dumps({"ocr": run("gpu", scenes), "hybrid": run("gpu", scenes, visual=True),
-                      "hybrid_fields": run("gpu", scenes, visual=True, fields=True),
+    print(json.dumps({"ocr": run("gpu", scenes),
+                      "ocr_fields": run("gpu", scenes, fields=True),
                       "rapid_regressions": run("rapid", stage11)}, indent=2))
 
 

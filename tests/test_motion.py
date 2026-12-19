@@ -3,7 +3,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from regional import RegionalConfig, contains, motion_candidate, region_view, translate
+from regional import RegionalConfig, contains, motion_candidate, region_view, scroll_preview, translate
 from safe_frame import FrameState, SafeFrameManager
 from sensitive_eval import block
 from sensitive_rules import Category
@@ -29,6 +29,22 @@ def shifted(image, shift):
     result = frame()
     region_view(result, target)[:] = region_view(image, translate(target, (-dx, -dy)))
     return result
+
+
+def test_interim_scroll_moves_only_previously_masked_pixels_and_hides_new_content():
+    image, texts = sample()
+    masked = image.copy()
+    region_view(masked, texts[0].bounds)[:] = 0
+    shift = (0, 24)
+    incoming = shifted(image, shift)
+    incoming[:24] = (217, 19, 231)
+    preview = scroll_preview(image, masked, incoming, texts, shift)
+    assert preview is not None and not preview.flags.writeable
+    np.testing.assert_array_equal(preview[:24], masked[:24])
+    assert not region_view(preview, translate(texts[0].bounds, shift)).any()
+    np.testing.assert_array_equal(region_view(preview, translate(texts[1].bounds, shift)),
+                                  region_view(image, texts[1].bounds))
+    assert scroll_preview(image, masked, np.full_like(image, 253), texts) is None
 
 
 @pytest.mark.parametrize("shift", [(0, 34), (0, -23), (27, 0), (-25, 0)])
@@ -100,7 +116,7 @@ def test_full_scan_clears_old_scroll_hold_only_with_exact_incoming_coverage(pixe
     image, texts = sample()
     rng = np.random.default_rng(1515)
     image[41:56, 84:226] = rng.integers(20, 245, (15, 142, 3), dtype=np.uint8)
-    screen = SafeFrameManager(SOURCE, regional=CONFIG)
+    screen = SafeFrameManager(SOURCE, regional=CONFIG, allow_unverified_guards=True)
     assert submit(screen, 1, image, texts, plan=screen.plan(image))
     shift = (0, 25)
     moved = shifted(image, shift)
@@ -124,7 +140,7 @@ def test_full_scroll_releases_old_iban_only_when_incoming_pixels_were_visible(in
     from masking import MaskPolicy
     from regional import Plan
 
-    screen = SafeFrameManager(SOURCE, policy=MaskPolicy(padding=0), regional=CONFIG)
+    screen = SafeFrameManager(SOURCE, policy=MaskPolicy(padding=0), regional=CONFIG, allow_unverified_guards=True)
     image, texts = sample()
     shift = (0, distance)
     old = texts[0]

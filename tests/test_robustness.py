@@ -11,14 +11,15 @@ from robustness import VALUES
 from safe_frame import CaptureSource, SafeFrameManager, _recognized_replacement
 from sensitive import analyze_sensitive
 from sensitive_eval import block
-from sensitive_rules import Category, Status
+from sensitive_rules import Category, Status, valid_iban
 
 
-def setup(size=(760, 410), *, padding=12, context=48):
+def setup(size=(760, 410), *, padding=12, context=48, allow_unverified_guards=True):
     bounds = (0, 0, *size)
     frame = np.full((size[1], size[0], 3), 226, np.uint8)
     return SafeFrameManager(CaptureSource("synthetic", bounds, bounds), MaskPolicy(padding=padding),
-                            regional=RegionalConfig(context=context)), frame
+                            regional=RegionalConfig(context=context),
+                            allow_unverified_guards=allow_unverified_guards), frame
 
 
 def submit(manager, frame, ident, texts, *, plan=None, evidence_texts=()):
@@ -120,7 +121,8 @@ def test_full_scan_protects_known_values_until_their_pixels_are_erased(category,
     partial = same_pixels.copy()
     partial[81:88, 66:120] = 226
     assert not submit(manager, partial, 3, ())
-    assert manager.output().image is carried.image
+    assert manager.approved.frame_id == carried.frame_id
+    assert manager.output().image is manager.approved.image
 
     erased = partial.copy()
     erased[75:95, 55:275] = 226
@@ -175,7 +177,8 @@ def test_regional_scan_cannot_release_partially_visible_known_password():
     plan = manager.plan(after)
     assert plan.regions is not None
     assert not submit(manager, after, 2, (), plan=plan)
-    assert manager.output().image is approved.image
+    assert manager.approved.frame_id == approved.frame_id
+    assert manager.output().image is manager.approved.image
     assert manager.plan(after).reason == "recovery"
 
 
@@ -240,6 +243,7 @@ def test_full_scan_releases_inline_mask_when_only_the_label_remains(label):
     assert manager.plan(unrelated, now=perf_counter() + 1).reason == "coverage_context_retry"
     assert not submit(manager, partial, 4, (block(label, bounds),), plan=retry)
     assert manager.plan(partial.copy()).reason == "coverage_retry_exhausted"
+    assert manager.plan(partial.copy(), now=perf_counter() + .5).reason == "coverage_context_retry"
 
     assert submit(manager, clean, 5, (block(label, label_bounds),))
     assert manager.output().metrics.mask_count == 0
@@ -461,7 +465,8 @@ def test_recoloured_ink_is_held_until_a_full_scan_confirms_a_replacement():
     after[115:124, 68:144:2] = 250
     text = block("Ordinary context", (300, 125, 120, 12))
     assert not submit(manager, after, 2, (text,))
-    assert manager.output().image is prior.image
+    assert manager.approved.frame_id == prior.frame_id
+    assert manager.output().image is manager.approved.image
 
     after[115:124, 68:144:2] = 80
     after[115:124, 69:197:2] = 250
@@ -505,8 +510,9 @@ def test_fresh_public_api_label_can_replace_the_old_email_position():
     np.testing.assert_array_equal(output[110:130, 60:136], after[110:130, 60:136])
 
 
-def test_full_scan_can_publish_a_moved_known_value_while_guarding_its_uncertain_old_area():
-    manager, before = setup()
+@pytest.mark.parametrize("allow_unverified_guards", [False, True])
+def test_full_scan_handles_uncertain_old_area_after_value_moves(allow_unverified_guards):
+    manager, before = setup(allow_unverified_guards=allow_unverified_guards)
     manager.regional = RegionalConfig(enabled=False)
     old = block("export@example.invalid", (60, 110, 180, 20))
     before[115:124, 68:230:2] = 45
@@ -517,11 +523,15 @@ def test_full_scan_can_publish_a_moved_known_value_while_guarding_its_uncertain_
     moved = block(old.text, (350, 110, 180, 20))
     after[115:124, 358:520:2] = 45
     after[200, 600] = 32
-    assert submit(manager, after, 2, (moved,))
-    guarded = manager.output().image
-    assert not np.any(region_view(guarded, old.bounds))
-    assert not np.any(region_view(guarded, moved.bounds))
-    assert np.all(guarded[200, 600] == 32)
+    assert submit(manager, after, 2, (moved,)) is allow_unverified_guards
+    output = manager.output()
+    assert not np.any(region_view(output.image, old.bounds))
+    if allow_unverified_guards:
+        assert not np.any(region_view(output.image, moved.bounds))
+        assert np.all(output.image[200, 600] == 32)
+    else:
+        assert output.frame_id == 1 and output.metrics.guarded_count == 0
+        assert np.all(output.image[200, 600] == before[200, 600])
 
     cleared = after.copy()
     cleared[110:130, 60:240] = 190
@@ -530,20 +540,44 @@ def test_full_scan_can_publish_a_moved_known_value_while_guarding_its_uncertain_
     assert not np.any(region_view(manager.output().image, moved.bounds))
 
 
-def test_full_scan_keeps_previous_approval_when_moved_value_is_not_recognized():
+def test_full_scan_holds_last_approval_when_moved_value_is_not_recognized():
     manager, before = setup()
     manager.regional = RegionalConfig(enabled=False)
     old = block("export@example.invalid", (60, 110, 180, 20))
     before[115:124, 68:230:2] = 45
     assert submit(manager, before, 1, (old,))
-    previous = manager.output().image
+    previous = manager.output()
 
     after = np.full_like(before, 190)
     after[115:124, 68:230:2] = 80
     after[115:124, 358:520:2] = 45
     unrelated = block("other@example.invalid", (350, 110, 180, 20))
     assert not submit(manager, after, 2, (unrelated,))
-    assert manager.output().image is previous
+    assert manager.approved.frame_id == previous.frame_id
+    assert manager.output().image is manager.approved.image
+
+
+def test_prior_coverage_failure_keeps_the_last_masked_frame():
+    manager, before = setup()
+    manager.regional = RegionalConfig(motion=True)
+    old = block("export@example.invalid", (60, 110, 180, 20))
+    before[115:124, 68:230:2] = 45
+    assert submit(manager, before, 1, (old,))
+
+    rejected = np.full_like(before, 190)
+    rejected[115:124, 68:230:2] = 80
+    rejected[115:124, 358:520:2] = 45
+    unrelated = block("other@example.invalid", (350, 110, 180, 20))
+    assert not submit(manager, rejected, 2, (unrelated,), plan=Plan(None, "full_only"))
+    assert manager.output().frame_id == 1
+    assert manager.output().failure == "Hassas alan kapsamı"
+
+    later = before.copy()
+    later[210:220, 300:380] = (3, 41, 97)
+    assert manager.interim_snapshot() is None
+    assert manager.interim_output(later, perf_counter(), None) is None
+    assert manager.output().image is manager.approved.image
+    assert not region_view(manager.output().image, old.bounds).any()
 
 
 @pytest.mark.parametrize("replace_pixel", [False, True])
@@ -644,6 +678,154 @@ def test_picture_transition_requires_second_scan_and_rejects_unmasked_relocated_
         assert manager.output().frame_id == 4
         assert np.all(manager.output().image[300, 600] == 24)
         assert manager.output().metrics.mask_count == 0
+
+
+@pytest.mark.parametrize("proof", ["aligned", "stationary", "missing_evidence", "old_fragment"])
+def test_iban_scene_recheck_uses_matched_pixels_to_finish_fresh_mask(proof):
+    manager, before = setup(padding=0)
+    old = block("TR12 0000 00A1 2B34 56CD E789 01", (60, 110, 180, 20))
+    rng = np.random.default_rng(417)
+    source = region_view(before, old.bounds)
+    source[:] = rng.integers(25, 215, source.shape, dtype=np.uint8)
+    assert submit(manager, before, 1, (old,))
+
+    after = rng.integers(40, 210, before.shape, dtype=np.uint8)
+    matched = (350, 220, 180, 20)
+    region_view(after, matched)[:] = source
+    if proof == "old_fragment":
+        region_view(after, (60, 110, 180, 12))[:] = source[:12]
+    current = block(old.text, (352, 221, 177, 18))
+    plan = manager.plan(after)
+    assert plan.reason == "coverage_scene_check" and plan.evidence
+    assert manager.queue(2, perf_counter(), plan=plan) and manager.begin(2)
+    result = OcrResult((current,), regions=((0, 0, *manager.source.size),), input_sizes=(manager.source.size,))
+    evidence = () if proof in ("missing_evidence", "stationary") else plan.evidence
+    assert manager.complete(Scan(2, after, False, result, None, evidence_regions=evidence))
+    if proof == "stationary":
+        assert manager.output().metrics.guarded_count == 1
+        plan = manager.plan(after, now=perf_counter() + 2)
+        assert plan.reason == "iban_guard_recheck" and plan.evidence
+        assert manager.queue(3, perf_counter(), plan=plan) and manager.begin(3)
+        assert manager.complete(Scan(3, after, False, result, None, evidence_regions=plan.evidence))
+    output = manager.output()
+    if proof in ("aligned", "stationary"):
+        assert not output.metrics.guarded_count
+        assert not region_view(output.image, matched).any()
+        np.testing.assert_array_equal(region_view(output.image, old.bounds), region_view(after, old.bounds))
+    else:
+        assert output.metrics.guarded_count
+        assert not region_view(output.image, old.bounds).any()
+
+
+@pytest.mark.parametrize("context", ["column", "one_iban", "other_column", "invalid_full"])
+def test_clipped_iban_is_masked_only_in_verified_account_column(context):
+    manager, image = setup(padding=0)
+    first = block("TR12 0000 00A1 2B34 56CD E789 01", (330, 52, 320, 22))
+    second = block("TR95 9999 90X1 2345 6789 0123 45", (331, 97, 321, 22))
+    value = "TR22 0012 0000 0000 1111 2222"
+    if context == "invalid_full":
+        value += " 00"
+    partial = block(value, (40 if context == "other_column" else 330, 142, 295, 22))
+    inputs = (first, partial) if context == "one_iban" else (first, second, partial)
+    assert submit(manager, image, 1, inputs)
+    output = manager.output()
+    candidates = [mask for mask in output.masks if mask.status == Status.SUSPECTED]
+    if context == "column":
+        assert [mask.bounds for mask in candidates] == [(330, 142, 322, 22)]
+        assert not region_view(output.image, candidates[0].bounds).any()
+    else:
+        assert not candidates
+        np.testing.assert_array_equal(region_view(output.image, partial.bounds), region_view(image, partial.bounds))
+
+
+def test_wrapped_uncertain_iban_suffix_and_cut_edge_stay_in_account_column():
+    manager, frame = setup(padding=0)
+    frame[:] = 31
+    known = (block("TR12 0000 00A1 2B34 56CD E789 01", (331, 53, 315, 22)),
+             block("TR95 9999 90X1 2345 6789 0123 45", (331, 103, 315, 22)))
+    prefix = block("TR22 0012 0000 0000 1111 2222", (330, 169, 305, 23))
+    suffix = block("Q1", (331, 192, 29, 22))
+    unrelated = block("11", (45, 192, 29, 22))
+    for item in (*known, prefix, suffix, unrelated):
+        region_view(frame, item.bounds)[3:19, 3:-2:3] = 190
+    frame[:8, 337:641:5] = 190
+    assert submit(manager, frame, 1, (*known, prefix, suffix, unrelated))
+    output = manager.output()
+    assert not region_view(output.image, suffix.bounds).any()
+    assert not output.image[:8, 337:641:5].any()
+    np.testing.assert_array_equal(output.image[:, :300], frame[:, :300])
+    assert len(output.masks) <= 6
+
+
+@pytest.mark.parametrize("verified_column", [False, True])
+def test_single_ocr_letter_repair_stays_inside_verified_iban_column(verified_column):
+    manager, frame = setup(padding=0)
+    full = next(value for check in range(2, 99)
+                if valid_iban(value := f"TR{check:02d}0001000000000000000111"))
+    corrupt = f"{full[:10]}O{full[11:]}"
+    assert not valid_iban(corrupt)
+    candidate = block(corrupt, (331, 172, 315, 22))
+    known = (block("TR12 0000 00A1 2B34 56CD E789 01", (331, 53, 315, 22)),
+             block("TR95 9999 90X1 2345 6789 0123 45", (331, 103, 315, 22)))
+    inputs = known + (candidate,) if verified_column else (candidate,)
+    assert submit(manager, frame, 1, inputs)
+    region = region_view(manager.output().image, candidate.bounds)
+    assert bool(region.any()) is not verified_column
+
+
+def test_iban_coverage_failure_holds_previous_masked_table():
+    manager, base = setup(padding=0)
+    rng = np.random.default_rng(7)
+    # Independent high-contrast anchors plus ordinary content to the left.
+    rows = (block("TR12 0000 00A1 2B34 56CD E789 01", (360, 150, 270, 22)),
+            block("TR95 9999 90X1 2345 6789 0123 45", (360, 220, 270, 22)))
+    texture = rng.integers(32, 232, base.shape, dtype=np.uint8)
+    base[:] = texture
+    assert submit(manager, base, 1, rows)
+    new = np.full_like(base, 221)
+    new[:330] = base[80:]
+    new[335:355, 370:590:2] = 40  # New unverified pixels beyond the old viewport.
+    manager.fail("Hassas alan kapsamı")
+    assert manager.interim_output(new, perf_counter(), None) is None
+    assert manager.output().image is manager.approved.image
+    for row in rows:
+        assert not region_view(manager.output().image, row.bounds).any()
+
+
+@pytest.mark.parametrize("observed", ["exact", "letter_misread", "different_digit"])
+def test_stationary_account_table_handles_selection_and_occluded_suffix(observed):
+    manager, baseline = setup(padding=0)
+    rows = (
+        block("TR12 0000 00A1 2B34 56CD E789 01", (331, 80, 305, 22)),
+        block("TR95 9999 90X1 2345 6789 0123 45", (331, 135, 305, 22)),
+    )
+    full = next(value for check in range(2, 99)
+                if valid_iban(value := f"TR{check:02d}0001000000000000000111"))
+    grouped = " ".join(full[i:i+4] for i in range(0, len(full), 4))
+    target = block(grouped, (331, 195, 305, 22))
+    public = block("Bank label", (32, 195, 140, 22))
+    for item in (*rows, target, public):
+        region_view(baseline, item.bounds)[:] = 33
+        region_view(baseline, item.bounds)[3:-3, 4:-4:3] = 180
+    assert submit(manager, baseline, 1, (*rows, target, public))
+    selected = baseline.copy()
+    selected[74:222, 20:660] = np.maximum(selected[74:222, 20:660], 85)
+    selected[192:220, 590:644] = 67
+    matching_prefix = observed != "different_digit"
+    partial_text = full[:22]
+    if observed != "exact":
+        partial_text = partial_text[:21] + ("O" if matching_prefix else str((int(partial_text[21]) + 1) % 10))
+    partial = block(partial_text.strip(), (332, 194, 202, 24))
+    assert submit(manager, selected, 2, (*rows, partial, public), plan=Plan(None, "full")) is matching_prefix
+    if matching_prefix:
+        old_ink = region_view(selected, target.bounds)[:, :, 0] == 180
+        assert not region_view(manager.output().image, target.bounds)[old_ink].any()
+        np.testing.assert_array_equal(region_view(manager.output().image, public.bounds),
+                                      region_view(selected, public.bounds))
+        assert submit(manager, selected, 3, (*rows, partial, public), plan=Plan(None, "full"))
+        assert len(manager.approved.coverage_anchors) <= 1
+    else:
+        assert manager.output().image is manager.approved.image
 
 
 def test_guarded_mask_allows_unrelated_regional_update_and_rechecks_its_own_area():
@@ -936,3 +1118,174 @@ def test_context_scan_merges_one_value_extent_but_keeps_a_separate_occurrence():
     assert len(manager.approved.protected) == 2
     assert not region_view(manager.output().image, wider.bounds).any()
     assert not region_view(manager.output().image, duplicate_value_elsewhere.bounds).any()
+
+
+@pytest.mark.parametrize("proof", ["verified_desktop", "no_baseline", "altered_lower_band"])
+def test_window_shrink_carves_only_proven_wallpaper_band_from_partial_iban_guard(proof):
+    manager, _ = setup(padding=0)
+    desktop = np.random.default_rng(5).integers(30, 220, (410, 760, 3), dtype=np.uint8)
+    ident = 1
+    if proof != "no_baseline":
+        assert submit(manager, desktop, ident, ())
+        ident += 1
+
+    window = desktop.copy()
+    window[25:175, 35:560] = 205
+    old_box = (230, 140, 230, 16)
+    region_view(window, old_box)[4:12, 8:215:5] = 28
+    iban = "TR12 0000 00A1 2B34 56CD E789 01"
+    assert submit(manager, window, ident, (block(iban, old_box),), plan=Plan(None, "full"))
+    ident += 1
+
+    shrunk = desktop.copy()
+    shrunk[25:149, 35:560] = window[25:149, 35:560]
+    if proof == "altered_lower_band":
+        shrunk[149:156, 238:445:5] = 95
+    moved_box = (230, 67, 230, 16)
+    region_view(shrunk, moved_box)[:] = region_view(window, old_box)
+
+    regional = manager.plan(shrunk)
+    assert regional.regions is not None
+    assert not submit(manager, shrunk, ident, (block(iban, moved_box),), plan=regional)
+    ident += 1
+    recovery = manager.plan(shrunk)
+    assert recovery.reason == "recovery" and recovery.regions is None
+    assert submit(manager, shrunk, ident, (block(iban, moved_box),), plan=recovery)
+
+    output = manager.output()
+    assert not region_view(output.image, moved_box).any()
+    assert not region_view(output.image, (230, 140, 230, 9)).any()
+    origins = {(detail.bounds, detail.category, detail.origin) for detail in output.masks}
+    if proof == "verified_desktop":
+        assert origins == {
+            (moved_box, Category.IBAN, "ocr_or_cache"),
+            ((230, 140, 230, 9), Category.IBAN, "guarded"),
+        }
+        np.testing.assert_array_equal(region_view(output.image, (230, 149, 230, 7)),
+                                      region_view(desktop, (230, 149, 230, 7)))
+        changed = shrunk.copy()
+        changed[155, 238:445:5] = 28
+        assert submit(manager, changed, ident + 1, (block(iban, moved_box),), plan=Plan(None, "full"))
+        assert not region_view(manager.output().image, old_box).any()
+        cleared = shrunk.copy()
+        cleared[140:149, 230:460] = 205
+        assert submit(manager, cleared, ident + 2, (block(iban, moved_box),))
+        assert manager.output().metrics.guarded_count == 0
+        np.testing.assert_array_equal(region_view(manager.output().image, old_box),
+                                      region_view(cleared, old_box))
+    else:
+        assert origins == {
+            (moved_box, Category.IBAN, "ocr_or_cache"),
+            (old_box, Category.IBAN, "guarded"),
+        }
+        assert not region_view(output.image, old_box).any()
+
+
+@pytest.mark.parametrize("proof", ["verified_desktop", "missing_context", "unverified_pixel"])
+def test_context_retry_approves_partial_iban_at_shrunk_window_edge_without_duplicate_iban(proof):
+    manager, _ = setup(padding=0)
+    desktop = np.random.default_rng(7).integers(30, 220, (410, 760, 3), dtype=np.uint8)
+    assert submit(manager, desktop, 1, ())
+
+    window = desktop.copy()
+    window[25:175, 35:560] = 205
+    top_iban = block("TR12 0000 00A1 2B34 56CD E789 01", (230, 67, 230, 16))
+    bottom_iban = block("TR95 9999 90X1 2345 6789 0123 45", (230, 140, 230, 16))
+    for item in (top_iban, bottom_iban):
+        region_view(window, item.bounds)[4:12, 8:215:5] = 28
+    assert submit(manager, window, 2, (top_iban, bottom_iban), plan=Plan(None, "full"))
+
+    shrunk = desktop.copy()
+    shrunk[25:149, 35:560] = window[25:149, 35:560]
+    if proof == "unverified_pixel":
+        shrunk[165, 70] ^= 255
+    assert not submit(manager, shrunk, 3, (top_iban,), plan=Plan(None, "full"))
+    retry = manager.plan(shrunk, now=perf_counter() + 1)
+    assert retry.reason == "coverage_context_retry" and retry.evidence
+    assert manager.queue(4, perf_counter(), plan=retry) and manager.begin(4)
+    result = OcrResult((top_iban,), regions=((0, 0, *manager.source.size),), input_sizes=(manager.source.size,))
+    evidence = () if proof == "missing_context" else retry.evidence
+    accepted = manager.complete(Scan(4, shrunk, False, result, None, evidence_regions=evidence))
+    assert accepted == (proof == "verified_desktop")
+
+    output = manager.output()
+    if not accepted:
+        assert output.frame_id == 2
+        assert not region_view(output.image, bottom_iban.bounds).any()
+        return
+    assert {(detail.bounds, detail.origin) for detail in output.masks} == {
+        (top_iban.bounds, "ocr_or_cache"),
+        ((230, 140, 230, 9), "guarded"),
+    }
+    assert not region_view(output.image, (230, 140, 230, 9)).any()
+    np.testing.assert_array_equal(region_view(output.image, (230, 149, 230, 7)),
+                                  region_view(desktop, (230, 149, 230, 7)))
+
+
+@pytest.mark.parametrize("residual_ink", [False, True])
+def test_shifted_interior_iban_keeps_guard_when_margin_is_unverified(residual_ink):
+    manager, frame = setup(padding=12)
+    frame[25:300, 35:560] = 245
+    iban = "TR12 0000 00A1 2B34 56CD E789 01"
+    old_box = (230, 70, 230, 16)
+    region_view(frame, old_box)[4:12, 2:229:3] = 28
+    assert submit(manager, frame, 1, (block(iban, old_box),))
+
+    shifted = np.full_like(frame, 226)
+    shifted[25:300, 35:560] = 245
+    shifted[84, 50:540] = 210
+    new_box = (246, 66, 230, 16)
+    region_view(shifted, new_box)[4:12, 2:229:3] = 28
+    if residual_ink:
+        shifted[75:81, 228:234] = 28
+    assert submit(manager, shifted, 2, (block(iban, new_box),), plan=Plan(None, "full"))
+    assert [detail.origin for detail in manager.output().masks] == ["ocr_or_cache", "guarded"]
+    assert not region_view(manager.output().image, old_box).any()
+
+
+@pytest.mark.parametrize("changed_incoming", [False, True])
+def test_scrolling_iban_table_uses_exact_motion_when_larger_text_is_static(changed_incoming):
+    manager, base = setup(padding=0)
+    rng = np.random.default_rng(541)
+    headers = tuple(block("Sabit arayüz metni", (x, y, 260, 16))
+                    for x in (20, 395) for y in (10, 35, 60, 85))
+    for header in headers:
+        pixels = region_view(base, header.bounds)
+        pixels[:] = rng.integers(30, 220, pixels.shape, dtype=np.uint8)
+    table = rng.integers(30, 220, (268, 360, 3), dtype=np.uint8)
+    rows = (block("TR12 0000 00A1 2B34 56CD E789 01", (195, 165, 190, 16)),
+            block("TR95 9999 90X1 2345 6789 0123 45", (195, 235, 190, 16)))
+    previous_rows = ()
+    for ident, offset in enumerate((0, 24, 48, 24, 0), 1):
+        image = base.copy()
+        image[120:340, 140:500] = table[48-offset:268-offset]
+        visible = tuple(block(row.text, (row.bounds[0], row.bounds[1] + offset, *row.bounds[2:])) for row in rows)
+        if changed_incoming and ident == 2:
+            image[165, 195] ^= 255
+        assert submit(manager, image, ident, (*headers, *visible), plan=Plan(None, "full"))
+        output = manager.output()
+        assert all(not region_view(output.image, row.bounds).any() for row in visible)
+        if changed_incoming and ident == 2:
+            assert any(mask.origin == "guarded" and mask.bounds == rows[0].bounds for mask in output.masks)
+            return
+        assert {mask.bounds for mask in output.masks} == {row.bounds for row in visible}
+        for old in previous_rows:
+            np.testing.assert_array_equal(region_view(output.image, old.bounds), region_view(image, old.bounds))
+        previous_rows = visible
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_scroll_margin_requires_local_coverage_and_rejects_distant_copy(duplicate):
+    manager, before = setup(padding=0)
+    box = (60, 110, 180, 20)
+    old = block("TR12 0000 00A1 2B34 56CD E789 01", box)
+    region_view(before, box)[:] = np.random.default_rng(44).integers(30, 210, (20, 180, 3), dtype=np.uint8)
+    assert submit(manager, before, 1, (old,))
+    after = before.copy()
+    if duplicate:
+        region_view(after, (350, 220, 180, 20))[:] = region_view(before, box)
+    margins = []
+    values = ((manager.approved.protected[0], before),)
+    assert manager._old_iban_pixels_covered(after, ((60, 111, 180, 19),), values,
+                                            scroll_margins=margins) is (not duplicate)
+    if not duplicate:
+        assert box in [entry[2] for entry in margins]

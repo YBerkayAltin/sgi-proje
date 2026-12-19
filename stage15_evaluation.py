@@ -62,7 +62,7 @@ def main():
     wanted = {"det_0065_slack", "det_01090_cursor", "det_01979_outlook", "det_01239_terminal", "det_00075_slack"}
     external = [scene for scene in screen_scenes(ROOT) if scene.name in wanted]
     assert len(external) == len(wanted), "Yerel ScreenLeak karşılaştırma örneklemi eksik."
-    worker = OcrWorker(OcrConfig(device="gpu", visual=True))
+    worker = OcrWorker(OcrConfig(device="gpu"))
     try:
         worker.prepare()
         poll(worker, 0, timeout=RAPID_WARMUP_TIMEOUT)
@@ -71,8 +71,7 @@ def main():
         for label, regional, tracking, visual, fields in (
             ("ocr", False, False, False, False),
             ("regional_motion", True, True, False, False),
-            ("ocr_visual", False, False, True, False),
-            ("full_hybrid", True, True, True, True),
+            ("motion_fields", True, True, False, True),
         ):
             worker.config = replace(worker.config, visual=visual)
             flags = {"tracking": tracking, "visual": visual, "fields": fields}

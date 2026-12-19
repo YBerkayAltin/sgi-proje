@@ -13,7 +13,7 @@ from config import OcrConfig
 from masking import MaskPolicy
 from ocr import OcrResult
 from ocr_worker import Scan
-from regional import RegionalConfig
+from regional import Plan, RegionalConfig
 from safe_frame import FrameState
 
 
@@ -119,6 +119,54 @@ def test_completed_ocr_wakes_session_without_taking_an_early_capture(live, monke
     assert len(grabs) == 1
 
 
+@pytest.mark.parametrize("live", [RegionalConfig()], indirect=True)
+def test_coverage_retries_static_scene_and_keeps_last_approval(live, monkeypatch):
+    session, worker, _, _, _ = live
+    changed = Event()
+    complete = pipeline.SafeFrameManager.complete
+    failures = 0
+
+    def grab(*_):
+        frame = np.full((4, 8, 3), 100, np.uint8)
+        if changed.is_set():
+            frame[:] = 120
+        return frame
+
+    def reject_twice(manager, scan):
+        nonlocal failures
+        if not changed.is_set() or failures == 2:
+            return complete(manager, scan)
+        failures += 1
+        plan = manager._pending.plan
+        manager.fail("Hassas alan kapsamı")
+        manager._remember_coverage_retry(scan, plan, (0, 0, 8, 4))
+        return False
+
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(pipeline.SafeFrameManager, "complete", reject_twice)
+    # The fixture worker has no context OCR. Keep its results deterministic.
+    submit = worker.submit
+    monkeypatch.setattr(worker, "submit", lambda ident, ts, image, **_: submit(ident, ts, image))
+    session.configure(pipeline.SourceChoice(1, "A"))
+    wait_for(lambda: worker.busy)
+    worker.release.set()
+    wait_for(lambda: (out := session.snapshot().output) and out.frame_id == 1)
+    changed.set()
+    wait_for(lambda: len(worker.submissions) == 2)
+    worker.release.set()
+    recovering = wait_for(lambda: view if (view := session.snapshot()).output.failure else None)
+    assert recovering.interim is None and recovering.output.published_at is not None
+    assert np.all(recovering.output.image == 100)
+    wait_for(lambda: len(worker.submissions) == 3)
+    worker.release.set()
+    wait_for(lambda: len(worker.submissions) == 4)
+    assert np.all(session.snapshot().output.image == 100)
+    worker.release.set()
+    refreshed = wait_for(lambda: out if (out := session.snapshot().output)
+                         and out.frame_id == worker.submissions[-1] else None)
+    assert np.all(refreshed.image == 120)
+
+
 def test_thread_source_change_immediately_invalidates_pending_approval(live):
     session, worker, grabs, _, closed = live
     session.configure(pipeline.SourceChoice(1, "A"))
@@ -138,6 +186,57 @@ def test_thread_source_change_immediately_invalidates_pending_approval(live):
     session.shutdown()
     session.join()
     assert worker.closed.is_set() and not session.is_alive() and closed
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(motion=True)], indirect=True)
+def test_coverage_verification_keeps_capture_running_and_discards_result_on_source_change(live, monkeypatch):
+    session, worker, grabs, *_ = live
+    entered, finish, finished = Event(), Event(), Event()
+    original = pipeline.SafeFrameManager.complete
+    monkeypatch.setattr(pipeline.SafeFrameManager, "plan", lambda *_: Plan(None, "coverage_scene_check"))
+    scene_changed = Event()
+    capture = pipeline.capture_bgr
+
+    def grab(desktop, region):
+        pixels = capture(desktop, region)
+        return pixels + 1 if region["left"] == 0 and scene_changed.is_set() else pixels
+
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+
+    def complete(manager, scan):
+        if manager.approved is None:
+            return original(manager, scan)
+        entered.set()
+        try:
+            assert finish.wait(4)
+            return original(manager, scan)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(pipeline.SafeFrameManager, "complete", complete)
+    session.configure(pipeline.SourceChoice(1, "A"))
+    try:
+        wait_for(lambda: worker.busy)
+        worker.release.set()
+        wait_for(lambda: (out := session.snapshot().output) is not None and out.frame_id is not None)
+        scene_changed.set()
+        wait_for(lambda: len(worker.submissions) >= 2)
+        worker.release.set()
+        assert entered.wait(3)
+        count = len(grabs)
+        wait_for(lambda: len(grabs) > count + 2)
+        session.configure(pipeline.SourceChoice(2, "B"))
+        wait_for(lambda: 20 in grabs)
+        finish.set()
+        assert finished.wait(3)
+        current = session.snapshot().output
+        assert current is None or current.frame_id is None
+        wait_for(lambda: worker.busy)
+        worker.release.set()
+        out = wait_for(lambda: o if (o := session.snapshot().output) and o.frame_id is not None else None)
+        assert np.all(out.image == 120)
+    finally:
+        finish.set()
 
 
 def test_generation_switch_during_poll_never_completes_the_retired_job(live, monkeypatch):
@@ -799,3 +898,369 @@ def test_live_profile_change_hides_old_approval_and_retires_inflight_scan(live):
     worker.release.set()
     current = wait_for(lambda: out if (out := session.snapshot().output) and out.frame_id else None)
     assert current.frame_id > obsolete and current.frame_id != old.frame_id
+
+
+def _make_interim_output(manager, captured_at, fill=77):
+    pixels = np.full_like(manager.approved.image, fill)
+    pixels.setflags(write=False)
+    return pipeline.SafeOutput(pixels, manager.state, manager.approved.frame_id,
+                               captured_at=captured_at, published_at=perf_counter())
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(enabled=True, motion=True)], indirect=True)
+def test_slow_interim_keeps_capture_and_ocr_running_and_publishes_approval_immediately(live, monkeypatch):
+    session, worker, grabs, *_ = live
+    pixel = 100
+    first_entered, first_release, first_done = Event(), Event(), Event()
+    composed_pixels = []
+
+    def grab(_desktop, region):
+        grabs.append(region["left"])
+        return np.full((4, 8, 3), pixel, np.uint8)
+
+    def slow_interim(manager, image, captured_at, plan):
+        val = int(image[0, 0, 0])
+        composed_pixels.append(val)
+        if len(composed_pixels) == 1:
+            first_entered.set()
+            try:
+                assert first_release.wait(4)
+                return _make_interim_output(manager, captured_at, fill=val)
+            finally:
+                first_done.set()
+        return _make_interim_output(manager, captured_at, fill=val)
+
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(pipeline.SafeFrameManager, "interim_output", slow_interim)
+
+    session.configure(pipeline.SourceChoice(1, "A"))
+    try:
+        wait_for(lambda: worker.busy)
+        worker.release.set()
+        first = wait_for(lambda: out if (out := session.snapshot().output) and out.frame_id else None)
+
+        # Trigger interim composition on pixel=110 and block inside interim_output.
+        pixel = 110
+        assert first_entered.wait(3)
+        grabs_at_block = len(grabs)
+
+        # While interim_output is blocked, capture continues and only the latest pending input is kept.
+        for next_val in (120, 130, 140, 150):
+            pixel = next_val
+            wait_for(lambda target=len(grabs) + 1: len(grabs) >= target)
+        assert len(grabs) >= grabs_at_block + 4
+
+        # OCR also continues and publishes the new full approval immediately without waiting for interim_output.
+        wait_for(lambda: len(worker.submissions) >= 2 and worker.busy)
+        worker.release.set()
+        approved = wait_for(lambda: out if (out := session.snapshot().output)
+                            and out.frame_id != first.frame_id else None)
+        assert not first_release.is_set()
+        assert approved.frame_id > first.frame_id
+        assert session.snapshot().interim is None
+
+        # Releasing the old-base interim (110) must drop its stale result; only the latest
+        # pending frame (150) is composed against the new approval, skipping 120/130/140.
+        first_release.set()
+        assert first_done.wait(3)
+        fresh = wait_for(lambda: session.snapshot().interim)
+        view = session.snapshot()
+        assert view.output.frame_id == approved.frame_id
+        assert fresh.frame_id == approved.frame_id
+        assert int(fresh.image[0, 0, 0]) == 150
+        assert composed_pixels == [110, 150]
+    finally:
+        first_release.set()
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(enabled=True, motion=True)], indirect=True)
+def test_async_interim_bounded_mailbox_avoids_starvation_and_never_regresses(live, monkeypatch):
+    session, worker, grabs, *_ = live
+    frame_val = [100]
+    published_interims = []
+    orig_on_publish = session._on_publish
+
+    def record_publish(view):
+        if view.interim is not None:
+            published_interims.append((view.interim.captured_at, int(view.interim.image[0, 0, 0])))
+        if orig_on_publish:
+            orig_on_publish(view)
+
+    session._on_publish = record_publish
+    active_count = [0]
+    max_active = [0]
+    started_vals = []
+
+    def grab(_desktop, region):
+        grabs.append(region["left"])
+        if frame_val[0] < 220 and session.snapshot().output and session.snapshot().output.frame_id:
+            frame_val[0] += 1
+        return np.full((4, 8, 3), frame_val[0], np.uint8)
+
+    def paced_interim(manager, image, captured_at, plan):
+        active_count[0] += 1
+        max_active[0] = max(max_active[0], active_count[0])
+        val = int(image[0, 0, 0])
+        started_vals.append(val)
+        try:
+            # Slower than the 10ms capture period: must not starve interim output.
+            sleep(0.025)
+            return _make_interim_output(manager, captured_at, fill=val)
+        finally:
+            active_count[0] -= 1
+
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(pipeline.SafeFrameManager, "interim_output", paced_interim)
+
+    session.configure(pipeline.SourceChoice(1, "A"))
+    wait_for(lambda: worker.busy)
+    worker.release.set()
+    wait_for(lambda: (out := session.snapshot().output) and out.frame_id)
+
+    # Keep OCR blocked while frames advance rapidly; interim must still progress smoothly.
+    wait_for(lambda: len({v for _, v in published_interims}) >= 3)
+    assert max_active[0] == 1
+    assert len(started_vals) < frame_val[0] - 100 + 2  # Intermediate frames collapsed in 1-slot pending mailbox.
+    times = [ts for ts, _ in published_interims]
+    vals = [v for _, v in published_interims]
+    assert times == sorted(times)
+    assert vals == sorted(vals)
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(enabled=True, motion=True)], indirect=True)
+def test_async_interim_drops_overly_stale_result_when_newer_frames_exist(live, monkeypatch):
+    session, worker, grabs, *_ = live
+    monkeypatch.setattr(pipeline, "INTERIM_MAX_LAG_S", 0.04)
+    val = [100]
+    entered, release = Event(), Event()
+    calls = [0]
+
+    def grab(_desktop, region):
+        grabs.append(region["left"])
+        if calls[0] >= 1 and val[0] < 160:
+            val[0] += 1
+        return np.full((4, 8, 3), val[0], np.uint8)
+
+    def delayed_first(manager, image, captured_at, plan):
+        calls[0] += 1
+        pixel = int(image[0, 0, 0])
+        if calls[0] == 1:
+            entered.set()
+            assert release.wait(4)
+            return _make_interim_output(manager, captured_at, fill=pixel)
+        return _make_interim_output(manager, captured_at, fill=pixel)
+
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(pipeline.SafeFrameManager, "interim_output", delayed_first)
+
+    session.configure(pipeline.SourceChoice(1, "A"))
+    try:
+        wait_for(lambda: worker.busy)
+        worker.release.set()
+        wait_for(lambda: (out := session.snapshot().output) and out.frame_id)
+        val[0] = 105
+        assert entered.wait(3)
+        # Let newer frames advance well past INTERIM_MAX_LAG_S (0.04s).
+        sleep(0.12)
+        assert val[0] > 108
+        release.set()
+        # First stale result (105) must be dropped, while a fresh newer frame is published.
+        fresh = wait_for(lambda: session.snapshot().interim)
+        assert int(fresh.image[0, 0, 0]) > 105
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(enabled=True, motion=True)], indirect=True)
+def test_same_latest_is_not_recomposed_after_new_approval(live, monkeypatch):
+    session, worker, grabs, *_ = live
+    pixel = [100]
+    composed = []
+
+    def grab(_desktop, region):
+        grabs.append(region["left"])
+        return np.full((4, 8, 3), pixel[0], np.uint8)
+
+    def record_interim(manager, image, captured_at, plan):
+        val = int(image[0, 0, 0])
+        composed.append((manager.approved.frame_id, val))
+        return _make_interim_output(manager, captured_at, fill=val)
+
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(pipeline.SafeFrameManager, "interim_output", record_interim)
+
+    session.configure(pipeline.SourceChoice(1, "A"))
+    wait_for(lambda: worker.busy)
+    worker.release.set()
+    first = wait_for(lambda: out if (out := session.snapshot().output) and out.frame_id else None)
+
+    # Frame 110 goes to OCR (held), then frame 120 becomes latest and gets composed once under first.frame_id.
+    pixel[0] = 110
+    wait_for(lambda: len(worker.submissions) >= 2 and worker.busy)
+    pixel[0] = 120
+    wait_for(lambda: (it := session.snapshot().interim) is not None and int(it.image[0, 0, 0]) == 120)
+    count_for_120 = sum(1 for _, v in composed if v == 120)
+    assert count_for_120 == 1
+
+    # Approve frame 110 while latest stays 120: must publish approval immediately and NOT recompose 120.
+    worker.release.set()
+    second = wait_for(lambda: out if (out := session.snapshot().output) and out.frame_id != first.frame_id else None)
+    assert second.frame_id > first.frame_id
+    mark = len(grabs)
+    wait_for(lambda: len(grabs) >= mark + 5)
+    assert sum(1 for _, v in composed if v == 120) == 1
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(enabled=True, motion=True)], indirect=True)
+@pytest.mark.parametrize("trigger", ["source_switch", "pause", "panic", "policy", "motion_off", "backend", "resize", "failure"])
+def test_stale_interim_rejected_across_invalidations(live, monkeypatch, trigger):
+    session, worker, grabs, *_ = live
+    pixel = [100]
+    size = [8, 4]
+    fail_capture = Event()
+    entered, release, done = Event(), Event(), Event()
+
+    def resolve(choice):
+        x = 0 if choice.number == 1 else 20
+        geometry = {"left": x, "top": 0, "width": size[0], "height": size[1], "unique_id": choice.monitor_id}
+        return geometry, geometry
+
+    def grab(_desktop, region):
+        grabs.append(region["left"])
+        if fail_capture.is_set():
+            raise ScreenShotError("Synthetic capture failure")
+        return np.full((region["height"], region["width"], 3), pixel[0], np.uint8)
+
+    def blocking_interim(manager, image, captured_at, plan):
+        entered.set()
+        try:
+            assert release.wait(4)
+            return _make_interim_output(manager, captured_at, fill=211)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(pipeline, "resolve_source", resolve)
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(pipeline.SafeFrameManager, "interim_output", blocking_interim)
+
+    session.configure(pipeline.SourceChoice(1, "A"))
+    try:
+        wait_for(lambda: worker.busy)
+        worker.release.set()
+        wait_for(lambda: (out := session.snapshot().output) and out.frame_id)
+
+        pixel[0] = 135
+        assert entered.wait(3)
+
+        if trigger == "source_switch":
+            session.configure(pipeline.SourceChoice(2, "B"))
+        elif trigger == "pause":
+            session.suspend(blackout=False)
+        elif trigger == "panic":
+            session.suspend(blackout=True)
+        elif trigger == "policy":
+            session.set_mask_options(padding=6, include_invalid=True)
+        elif trigger == "motion_off":
+            session.set_motion(False)
+        elif trigger == "backend":
+            def unavailable(*_args, **_kwargs):
+                raise ImportError("Synthetic DXcam stub; this test covers interim invalidation, not real DXGI")
+
+            monkeypatch.setattr(pipeline, "DxcamCapture", unavailable)
+            session.set_capture_backend("dxcam")
+        elif trigger == "resize":
+            size[0], size[1] = 12, 6
+            wait_for(lambda: session.snapshot().source and session.snapshot().source.size == (12, 6))
+        elif trigger == "failure":
+            fail_capture.set()
+            wait_for(lambda: session.snapshot().status == "capture")
+
+        assert session.snapshot().interim is None
+        release.set()
+        assert done.wait(3)
+        sleep(0.05)
+        view = session.snapshot()
+        assert view.interim is None
+        if trigger == "panic":
+            assert view.output is None
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("live", [RegionalConfig(enabled=True, motion=True)], indirect=True)
+def test_interim_preserves_masks_and_never_exposes_raw_pixels(live, monkeypatch):
+    from regional import region_view, translate
+    from sensitive_eval import block
+
+    session, worker, grabs, *_ = live
+    width, height = 320, 240
+    rng = np.random.default_rng(7)
+    base = np.full((height, width, 3), 235, np.uint8)
+    for y in range(24, height - 24, 32):
+        base[y:y + 18, 24:width - 24] = rng.integers(30, 190, (18, width - 48, 3), dtype=np.uint8)
+    iban_box = (30, 56, 200, 18)
+    other_box = (30, 120, 160, 18)
+    texts = (
+        block("TR12 0000 00A1 2B34 56CD E789 01", iban_box),
+        block("Genel bilgi satiri", other_box),
+    )
+
+    shift = (0, 20)
+    scrolled = np.full_like(base, 210)
+    scrolled[20:, :] = base[:-20, :]
+    scrolled[:20, :] = (217, 19, 231)  # New unapproved raw pixels entering at top.
+
+    phase = [0]
+
+    def resolve(choice):
+        geometry = {"left": 0, "top": 0, "width": width, "height": height, "unique_id": choice.monitor_id}
+        return geometry, geometry
+
+    def grab(_desktop, region):
+        grabs.append(region["left"])
+        return (base if phase[0] == 0 else scrolled).copy()
+
+    def submit_with_iban(frame_id, captured, image, regions=None, **_kwargs):
+        worker.submissions.append(frame_id)
+        expected = tuple(regions) if regions is not None else ((0, 0, width, height),)
+        sizes = tuple((w, h) for _, _, w, h in expected)
+        result = OcrResult(texts=texts if regions is None else (), input_sizes=sizes, regions=regions)
+        worker.job = Scan(frame_id, image.copy(), regions is not None, result, None, owns_image=True)
+        return True
+
+    monkeypatch.setattr(pipeline, "resolve_source", resolve)
+    monkeypatch.setattr(pipeline, "capture_bgr", grab)
+    monkeypatch.setattr(worker, "submit", submit_with_iban)
+
+    session.configure(pipeline.SourceChoice(1, "A"))
+    wait_for(lambda: worker.busy)
+    worker.release.set()
+    approved = wait_for(lambda: out if (out := session.snapshot().output) and out.frame_id else None)
+    # Approved frame must mask the IBAN box.
+    assert not region_view(approved.image, iban_box).any()
+
+    # The new strip keeps approved pixels until OCR finishes.
+    phase[0] = 1
+    interim = wait_for(lambda: session.snapshot().interim)
+    assert interim.frame_id == approved.frame_id
+    assert not interim.image.flags.writeable
+    np.testing.assert_array_equal(interim.image[:20], approved.image[:20])
+    assert not region_view(interim.image, translate(iban_box, shift)).any()
+    assert not np.shares_memory(interim.image, scrolled)
+
+    # Defense-in-depth: even if scroll_preview were tricked into returning raw pixels, it is rejected.
+    monkeypatch.setattr(pipeline.SafeFrameManager, "interim_output",
+                        lambda mgr, image, ts, _p: pipeline.SafeOutput(
+                            image, mgr.state, mgr.approved.frame_id, captured_at=ts, published_at=perf_counter()))
+    phase[0] = 0
+    # Feed a fresh pixel mutation so a new interim job runs with the raw-returning mock.
+    base_mutated = base.copy()
+    base_mutated[0, 0] = (1, 2, 3)
+    scrolled_mutated = scrolled.copy()
+    scrolled_mutated[20, 0] = (4, 5, 6)
+    monkeypatch.setattr(pipeline, "capture_bgr", lambda *_: scrolled_mutated.copy())
+    prev_interim = interim
+    sleep(0.08)
+    current_interim = session.snapshot().interim
+    # Raw-returning interim must never replace the safe interim.
+    assert current_interim is prev_interim or current_interim is None

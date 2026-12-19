@@ -1,3 +1,4 @@
+import logging
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ Predict = Callable[[Image], Iterable[Mapping]]
 MODEL_ROOT = Path(__file__).resolve().parent / ".ocr-models"
 DETECTION_MODEL = "PP-OCRv5_mobile_det"
 RECOGNITION_MODEL = "latin_PP-OCRv5_mobile_rec"
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -74,7 +76,7 @@ def load_paddle(device: Literal["cpu", "gpu"] = "cpu") -> Predict:
         if not paddle.is_compiled_with_cuda() or paddle.device.cuda.device_count() < 1:
             raise RuntimeError("CUDA OCR aygıtı bulunamadı.")
         paddle.set_device("gpu:0")
-        gpu_options = {"text_recognition_batch_size": 6}
+        gpu_options = {"text_recognition_batch_size": 16}
     from paddleocr import PaddleOCR
 
     pipeline = PaddleOCR(
@@ -110,8 +112,8 @@ def crop_with_context(box: Rectangle, width: int, height: int, padding: int) -> 
 def prepare_image(image: Image, config: OcrConfig) -> Image:
     if config.scale != 1:
         height, width = image.shape[:2]
-        image = cv2.resize(image, (round(width * config.scale), round(height * config.scale)),
-                           interpolation=cv2.INTER_CUBIC)
+        image = cv2.resize(image, (max(1, round(width * config.scale)), max(1, round(height * config.scale))),
+                           interpolation=cv2.INTER_AREA if config.scale < 1 else cv2.INTER_CUBIC)
     if config.preprocessing != "original":
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         if config.preprocessing == "otsu":
@@ -235,6 +237,7 @@ class OcrEngine:
             except FileNotFoundError:
                 return OcrResult(model_load_ms=(perf_counter() - started) * 1000, error="models_missing")
             except Exception:
+                _log.exception("OCR motoru başlatılamadı (device=%s)", self.config.device)
                 return OcrResult(model_load_ms=(perf_counter() - started) * 1000, error="init")
             load_ms = (perf_counter() - started) * 1000
 
@@ -274,6 +277,8 @@ class OcrEngine:
                         kept.append(item)
                 texts = kept
         except Exception:
+            _log.exception("OCR tahmin adımında beklenmeyen hata (device=%s, kutular=%d)",
+                           self.config.device, len(boxes))
             texts = []
             error = "prediction"
 

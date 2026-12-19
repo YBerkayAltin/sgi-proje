@@ -45,12 +45,15 @@ class OcrConfig:
     padding: int = 48
     device: OcrDevice = "cpu"
     visual: bool = False
+    yolo: bool = False
 
     def __post_init__(self) -> None:
+        # Legacy callers may still pass visual=True. RF-DETR is archived.
+        object.__setattr__(self, "visual", False)
         if self.preprocessing not in ("original", "gray", "otsu"):
             raise ValueError("OCR ön işleme yöntemi geçersiz.")
-        if not 1 <= self.scale <= 4:
-            raise ValueError("OCR ölçeği 1 ile 4 arasında olmalı.")
+        if not 0.5 <= self.scale <= 4:
+            raise ValueError("OCR ölçeği 0,5 ile 4 arasında olmalı.")
         if self.padding < 0:
             raise ValueError("OCR bağlam payı negatif olamaz.")
         if self.device not in ("cpu", "gpu", "auto", "rapid"):

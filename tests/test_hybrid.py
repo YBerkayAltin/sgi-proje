@@ -20,7 +20,7 @@ from test_regional import CONFIG, SIZE, SOURCE, frame, submit
 from visual_pii import CLASSES, VisualDetector, VisualHit, VisualResult, decode
 
 
-def test_regional_ocr_and_visual_inference_receive_same_frame_at_required_sizes(monkeypatch):
+def test_archived_model_cannot_run_even_with_legacy_settings(monkeypatch):
     image = frame()
     scanned = []
 
@@ -32,20 +32,18 @@ def test_regional_ocr_and_visual_inference_receive_same_frame_at_required_sizes(
             scanned.append(regions)
             return OcrResult(regions=regions)
 
-    class Visual:
-        def scan(self, frame_id, raw):
-            assert raw is image and raw.shape[1::-1] == SIZE
-            return VisualResult(frame_id, SIZE)
-
     monkeypatch.setattr(ocr_worker, "_engine", OCR())
-    monkeypatch.setattr(ocr_worker, "_visual", Visual())
+    assert not OCR.config.visual
+    monkeypatch.setattr(ocr_worker, "_scan_visual", lambda *_: pytest.fail("RF-DETR executed"))
+    with pytest.raises(RuntimeError, match="RF-DETR"):
+        VisualDetector()
     regions = ((20, 30, 40, 50),)
-    reply, _ = ocr_worker._scan(7, image, regions, prepared=True)
-    assert scanned == [regions] and reply.frame_id == reply.visual.frame_id == 7
+    reply, _ = ocr_worker._scan(7, image, regions, prepared=True, visual=True)
+    assert scanned == [regions] and reply.frame_id == 7 and reply.visual is None
 
 
 def test_cpu_ocr_allows_initial_cuda_model_warmup_to_finish(monkeypatch):
-    worker = ocr_worker.OcrWorker(OcrConfig(visual=True))
+    worker = ocr_worker.OcrWorker(OcrConfig(yolo=True))
     monkeypatch.setattr(worker, "_dispatch", lambda *_: setattr(worker, "future", Future()))
     try:
         monkeypatch.setattr(ocr_worker, "perf_counter", lambda: 0.0)
@@ -259,7 +257,7 @@ def test_same_visual_input_uses_current_frame_id_without_running_model_again():
     assert detector.session.calls == 2
 
 
-def test_context_retry_reuses_only_an_identical_full_result_and_keeps_periodic_ocr(monkeypatch):
+def test_context_retry_scans_full_frame_and_requested_evidence_regions(monkeypatch):
     images = []
 
     class Engine:
@@ -270,18 +268,15 @@ def test_context_retry_reuses_only_an_identical_full_result_and_keeps_periodic_o
             return OcrResult(regions=regions, elapsed_ms=10)
 
     monkeypatch.setattr(ocr_worker, "_engine", Engine())
-    monkeypatch.setattr(ocr_worker, "_last_full", None)
     image = frame()
     evidence = ((15, 10, 90, 35),)
     ocr_worker._scan(1, image, None)
     retry, _ = ocr_worker._scan(2, image.copy(), None, evidence=evidence)
-    assert images == [None, evidence]
+    assert images == [None, None, evidence]
     assert retry.evidence_ms == 10 and retry.evidence_regions == evidence
+    assert retry.result.elapsed_ms == 20
     ocr_worker._scan(3, image, None)
-    changed = image.copy()
-    changed[12:20, 18:28] = 0
-    ocr_worker._scan(4, changed, None, evidence=evidence)
-    assert images[-3:] == [None, None, evidence]
+    assert images[-1] is None
 
 
 def test_visual_category_filter_preserves_ocr_and_reports_only_painted_masks():

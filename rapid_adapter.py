@@ -1,20 +1,43 @@
 import ctypes
+import logging
 import os
 from pathlib import Path
 import re
 
 
 MODELS = ("ch_PP-OCRv5_det_mobile.onnx", "latin_PP-OCRv5_rec_mobile.onnx")
+TRT_PROVIDER = "TensorrtExecutionProvider"
 CUDA_PROVIDER = "CUDAExecutionProvider"
 # ONNX Runtime 1.26 Windows CUDA 12 runtime dependencies, with cuBLAS Lt first.
 CUDA_DLLS = ("cublasLt64_12.dll", "cublas64_12.dll", "cufft64_11.dll",
              "cudart64_12.dll", "curand64_10.dll", "cudnn64_9.dll")
 API_LABEL_CONFUSION = re.compile(r"(?<!\w)APl(?=[ _-]KEY(?:[ \t]*[:=]|[ \t]*\Z))")
+_log = logging.getLogger(__name__)
 
 
-def _cuda_session(ort, path: Path, options):
-    providers = [(CUDA_PROVIDER, {"cudnn_conv_algo_search": "HEURISTIC"})]
-    session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
+def _trt_options(cache_dir: Path) -> dict[str, object]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "trt_fp16_enable": True,
+        "trt_engine_cache_enable": True,
+        "trt_engine_cache_path": str(cache_dir.resolve()),
+    }
+
+
+def _cuda_session(ort, path: Path, options, *, trt_cache: Path | None = None):
+    cuda = (CUDA_PROVIDER, {"cudnn_conv_algo_search": "HEURISTIC"})
+    if trt_cache is not None and TRT_PROVIDER in getattr(ort, "get_available_providers", lambda: ())():
+        providers = [(TRT_PROVIDER, _trt_options(trt_cache)), cuda]
+        try:
+            session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
+            active = session.get_providers()
+            if TRT_PROVIDER in active or CUDA_PROVIDER in active:
+                session.disable_fallback()
+                return session
+        except Exception:
+            _log.warning("TensorRT FP16 oturumu açılamadı (%s); CUDAExecutionProvider ile devam ediliyor.",
+                         path.name, exc_info=True)
+    session = ort.InferenceSession(str(path), sess_options=options, providers=[cuda])
     if CUDA_PROVIDER not in session.get_providers():
         raise RuntimeError("ONNX Runtime CUDA oturumu açılamadı.")
     session.disable_fallback()
@@ -56,7 +79,11 @@ class RapidPrediction:
 
         if CUDA_PROVIDER not in ort.get_available_providers():
             raise RuntimeError("ONNX Runtime CUDA sağlayıcısı bulunamadı.")
-        self.detection, self.recognition = (_cuda_session(ort, path, (options or {}).get(path.name)) for path in models)
+        use_trt = os.environ.get("SSG_RAPID_TRT", "0").strip().lower() in ("1", "true", "yes")
+        trt_cache = (model_root / "trt-cache") if use_trt else None
+        self.detection, self.recognition = (
+            _cuda_session(ort, path, (options or {}).get(path.name), trt_cache=trt_cache) for path in models
+        )
         if not self.recognition.get_modelmeta().custom_metadata_map.get("character"):
             raise RuntimeError("Yerel RapidOCR tanıma sözlüğü bulunamadı.")
 
@@ -80,7 +107,7 @@ class RapidPrediction:
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
             "Rec.lang_type": LangRec.LATIN,
-            "Rec.rec_batch_num": 6,
+            "Rec.rec_batch_num": 16,
         })
         # RapidOCR accepts ready ORT sessions. OmegaConf needs object values enabled
         # for these two entries so the reader uses the checked sessions directly.

@@ -43,7 +43,7 @@ def parse_args(argv: list[str] | None = None, *, gui_default: bool = False) -> a
     parser.add_argument("--ocr", action="store_true", help="Manuel OCR önizlemesini etkinleştir.")
     parser.add_argument("--ocr-preprocess", choices=("original", "gray", "otsu"),
                         default=OCR_DEFAULTS.preprocessing, help="OCR ön işleme yöntemi.")
-    parser.add_argument("--ocr-scale", type=float, default=OCR_DEFAULTS.scale, help="OCR büyütme oranı.")
+    parser.add_argument("--ocr-scale", type=float, default=OCR_DEFAULTS.scale, help="OCR giriş ölçeği (0,5–4).")
     parser.add_argument("--ocr-padding", type=int, default=OCR_DEFAULTS.padding,
                         help="Bölgesel OCR için piksel cinsinden bağlam payı.")
     parser.add_argument("--sensitive", action="store_true", help="OCR ve hassas bölge önizlemesini aç.")

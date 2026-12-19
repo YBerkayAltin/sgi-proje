@@ -1,4 +1,22 @@
 from importlib.util import find_spec
+import logging
+import sys
+
+# Windows spawn also executes this file in the OCR worker. Install before
+# imports so Paddle's where.exe probes don't flash consoles over the GUI.
+if sys.platform == "win32" and sys.executable.lower().endswith("pythonw.exe"):
+    import subprocess
+
+    class _WindowlessProcess(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            flags = kwargs.get("creationflags", 0)
+            if len(args) <= 13 and not flags & (subprocess.CREATE_NEW_CONSOLE | subprocess.DETACHED_PROCESS):
+                kwargs["creationflags"] = flags | subprocess.CREATE_NO_WINDOW
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _WindowlessProcess
+
+_log = logging.getLogger(__name__)
 
 
 def launch() -> int:
@@ -19,6 +37,7 @@ def launch() -> int:
     except FileNotFoundError:
         message = "Yerel PaddleOCR modelleri eksik. README dosyasındaki model hazırlama adımlarını uygulayın."
     except Exception:
+        _log.exception("SensitiveScreenGuard başlatılamadı.")
         message = "Uygulama başlatılamadı. Windows masaüstü ve ekranın kullanılabilir olduğunu kontrol edin."
     app = QApplication.instance() or QApplication([])
     QMessageBox.critical(None, "SensitiveScreenGuard", message)

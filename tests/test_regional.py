@@ -77,6 +77,19 @@ def test_exact_pixels_distinguish_colors_with_identical_grayscale():
     assert decision.reason == "regional" and contains(decision.regions[0], (60, 50, 1, 1))
 
 
+def test_fragmented_video_keeps_context_and_whole_text_in_one_crop():
+    changes = np.zeros((240, 340), np.uint8)
+    changes[50:140:10, 50:140:10] = 255
+    label = block("example", (130, 56, 48, 18))
+    plan = choose_regions(changes.copy(), (label,), CONFIG)
+    assert plan.reason == "regional"
+    region, = plan.regions
+    assert contains(region, (41, 41, 99, 99))
+    assert contains(region, label.bounds)
+    changes[220, 320] = 255
+    assert choose_regions(changes, (label,), CONFIG).regions is None
+
+
 @pytest.mark.parametrize("reason", ["many", "large"])
 def test_fragmentation_or_area_falls_back_to_full(reason):
     before, changed = frame(), frame()

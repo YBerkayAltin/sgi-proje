@@ -16,6 +16,7 @@ class SafePreview(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._repeat = repeat
         self._image = QImage()
+        self._buffer: np.ndarray | None = None
         self._last_published_at = float("-inf")
         self.painted_at: float | None = None
 
@@ -25,6 +26,7 @@ class SafePreview(QWidget):
         if output is None or output.frame_id is None:
             if not self._image.isNull():
                 self._image = QImage()
+                self._buffer = None
                 self.painted_at = None
                 self.repaint()
             return
@@ -41,7 +43,9 @@ class SafePreview(QWidget):
             self.present(None)
             return
         height, width = pixels.shape[:2]
-        self._image = QImage(pixels.data, width, height, pixels.strides[0], QImage.Format.Format_BGR888).copy()
+        # SafeOutput seals pixels read-only and contiguous; keep a reference instead of copying.
+        self._buffer = pixels
+        self._image = QImage(pixels.data, width, height, pixels.strides[0], QImage.Format.Format_BGR888)
         self._last_published_at = output.published_at
         self.painted_at = None
         self.update()
@@ -68,6 +72,14 @@ class ShareWindow(SafePreview):
         self.setWindowTitle(SHARE_TITLE)
         self.setMinimumSize(240, 135)
         self.resize(900, 506)
+        self._showing_interim = False
+
+    def present_stream(self, approved: SafeOutput | None, interim: SafeOutput | None) -> None:
+        if self._showing_interim and interim is None:
+            # On pause or invalidation the approved reference can predate the interim display.
+            self._last_published_at = float("-inf")
+        self._showing_interim = interim is not None
+        self.present(interim or approved)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_F11 or (event.key() == Qt.Key.Key_Escape and self.isFullScreen()):

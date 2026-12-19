@@ -428,7 +428,6 @@ def run(args):
         stack.callback(control.close)
         control.ocr_engine.setCurrentIndex(control.ocr_engine.findData(args.ocr))
         control.motion.setChecked(args.motion)
-        control.visual.setChecked(args.visual)
         control.smart_fields.setChecked(args.smart_fields)
         control.open_share()
         share = control.share
@@ -445,7 +444,7 @@ def run(args):
         assert not capture_session.share_overlaps(int(share.winId()), (x, y, *SIZE)), "Test paylaşım penceresi kaynakla kesişiyor"
         emit("environment", started_at=start, capture=args.capture, ocr=args.ocr, browser=args.browser.name,
              monitor=[monitor["width"],monitor["height"]], dpr=dpr, size=SIZE, motion=args.motion,
-             visual=args.visual, smart_fields=args.smart_fields)
+             visual=False, smart_fields=args.smart_fields)
         browser = Browser(stack, args.browser, title, (580, 0) if wide else (x+SIZE[0]+48, 420))
         assert browser.call(VIDEO)
         browser.call(f"window.ssgSource = {json.dumps(SIZE)}; window.ssgFast = {json.dumps(bool(args.stream))}; true")
@@ -640,7 +639,7 @@ def run(args):
             pending[initial] = (pending[initial][0], action, SIZE)
             emit("phase", name="cold", edge="start", at=action)
             control.start_capture()
-            verify(initial, approval_timeout=220 if args.ocr == "rapid" or args.visual else 105)
+            verify(initial, approval_timeout=220 if args.ocr == "rapid" else 105)
             view = session.snapshot()
             assert (view.capture_backend, view.ocr_device) == (args.capture, args.ocr)
             worker, = workers
@@ -766,7 +765,6 @@ if __name__ == "__main__":
     parser.add_argument("--short", action="store_true", help="Bitiş stresi ve hata enjeksiyonu olmadan kısa paylaşım testi.")
     parser.add_argument("--iban-only", action="store_true", help="Dört IBAN sahnesini ayrı başlangıç onaylarında doğrula.")
     parser.add_argument("--motion", action="store_true", help="Uygulamada kaydırma takibini etkinleştir.")
-    parser.add_argument("--visual", action="store_true", help="Screenpipe görsel tespitini etkinleştir.")
     parser.add_argument("--smart-fields", action="store_true", help="Akıllı giriş alanı tespitini etkinleştir.")
     parser.add_argument("--motion-trial", action="store_true", help="Kısa, iki yönlü dikey kaydırma karşılaştırması.")
     parser.add_argument("--trace-ocr", action="store_true")

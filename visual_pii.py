@@ -67,8 +67,13 @@ def decode(outputs, size):
             yield VisualHit(bounds, label, float(score))
 
 
+RFDETR_ENABLED = False
+
+
 class VisualDetector:
     def __init__(self, model=MODEL):
+        if not RFDETR_ENABLED:
+            raise RuntimeError("RF-DETR devre dışı.")
         if not model.is_file():
             raise FileNotFoundError("Yerel Screenpipe ONNX dosyası eksik.")
         executable = Path(os.environ.get("SSG_RAPID_PYTHON") or

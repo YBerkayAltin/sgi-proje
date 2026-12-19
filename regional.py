@@ -35,6 +35,7 @@ class Plan:
     motion_ms: float = 0.0
     evidence: tuple[Rectangle, ...] = ()
     retry_frame: int | None = None
+    plan_ms: float = 0.0
 
 
 def pixel_changes(before: Image, after: Image) -> Image:
@@ -55,6 +56,50 @@ def translate(box: Rectangle, shift: tuple[int, int]) -> Rectangle:
     x, y, w, h = box
     dx, dy = shift
     return x + dx, y + dy, w, h
+
+
+def scroll_preview(before: Image, masked: Image, after: Image, texts: tuple[OcrText, ...],
+                   shift: tuple[int, int] | None = None, *, stationary_only: bool = False) -> Image | None:
+    """Compose only from the masked reference. Current pixels can only validate copies."""
+    stable = cv2.bitwise_not(pixel_changes(before, after))
+    height, width = stable.shape
+    fixed_count = cv2.countNonZero(stable)
+    if fixed_count == width * height or stationary_only:
+        return None
+    min_resolved = width * height * .85
+    shift = shift or motion_candidate(before, after, texts)
+    if shift is None and fixed_count < min_resolved:
+        shift = motion_candidate(before, after, texts, diagonal=True)
+    if shift is None:
+        return None
+    dx, dy = shift
+    target = max(0, dx), max(0, dy), width - abs(dx), height - abs(dy)
+    source = translate(target, (-dx, -dy))
+    moved = cv2.bitwise_not(pixel_changes(region_view(before, source), region_view(after, target)))
+    resolved = stable.copy()
+    updated = region_view(resolved, target)
+    cv2.bitwise_or(updated, moved, dst=updated)
+    if cv2.countNonZero(resolved) < min_resolved:
+        return None
+    # Each copied neighborhood must come from one alignment. A seam between
+    # alignments must not join fragments into a newly readable value.
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (33, 33))
+    fixed_trusted = cv2.erode(stable, kernel)
+    # Unresolved areas retain the last approved pixels until OCR finishes.
+    preview = masked.copy()
+    moved_pixels = region_view(masked, source)
+    # In ambiguous pixels, preserve black masks from either reference position.
+    fixed = region_view(fixed_trusted, target)
+    visible = region_view(preview, target)
+    cv2.bitwise_and(visible, moved_pixels, dst=visible, mask=cv2.bitwise_and(fixed, moved))
+    trusted = cv2.erode(moved, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    # Respect stationary black masks even where their surroundings changed.
+    same = region_view(stable, target)
+    only_moved = cv2.bitwise_and(trusted, cv2.bitwise_not(fixed))
+    cv2.copyTo(moved_pixels, only_moved, visible)
+    cv2.bitwise_and(visible, region_view(masked, target), dst=visible, mask=cv2.bitwise_and(same, only_moved))
+    preview.setflags(write=False)
+    return preview
 
 
 def translate_text(text: OcrText, shift: tuple[int, int]) -> OcrText:
@@ -83,8 +128,9 @@ def verified_motion_hint(before: Image, after: Image, texts: tuple[OcrText, ...]
     return False
 
 
-def motion_candidate(before: Image, after: Image, texts: tuple[OcrText, ...]) -> tuple[int, int] | None:
-    """Find one axis-aligned displacement agreed on by distinct text patches."""
+def motion_candidate(before: Image, after: Image, texts: tuple[OcrText, ...], *,
+                     diagonal: bool = False, vertical_limit: int | None = None) -> tuple[int, int] | None:
+    """Find one displacement agreed on by distinct text patches."""
     size = before.shape[1::-1]
     width, height = size
     votes: dict[tuple[int, int], list[Rectangle]] = {}
@@ -100,11 +146,13 @@ def motion_candidate(before: Image, after: Image, texts: tuple[OcrText, ...]) ->
             continue
         template = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
         matches = set()
-        for horizontal in (True, False):
-            reach = min(200, (width if horizontal else height) // 3)
-            left, top = (max(0, x - reach), y) if horizontal else (x, max(0, y - reach))
-            right = min(width, x + pw + reach) if horizontal else x + pw
-            bottom = y + ph if horizontal else min(height, y + ph + reach)
+        axes = ((False, True),) if vertical_limit is not None else (
+            ((True, True),) if diagonal else ((True, False), (False, True)))
+        for horizontal, vertical in axes:
+            rx = min(200, width // 3) if horizontal else 0
+            ry = (min(200, height // 3) if vertical_limit is None else vertical_limit) if vertical else 0
+            left, top = max(0, x - rx), max(0, y - ry)
+            right, bottom = min(width, x + pw + rx), min(height, y + ph + ry)
             target = region_view(after, (left, top, right - left, bottom - top))
             scores = cv2.matchTemplate(cv2.cvtColor(target, cv2.COLOR_BGR2GRAY), template, cv2.TM_SQDIFF_NORMED)
             positions = np.argwhere(scores <= 1e-4)
@@ -166,11 +214,17 @@ def choose_regions(changes: Image, texts: tuple[OcrText, ...], config: RegionalC
     height, width = changes.shape
     size = (width, height)
     kernel = np.ones((config.kernel, config.kernel), np.uint8)
-    contours, _ = cv2.findContours(cv2.dilate(changes, kernel), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    # Limit fragmentation before the pairwise merging pass.
+    expanded = cv2.dilate(changes, kernel)
+    contours, _ = cv2.findContours(expanded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Many tiny changes inside one video or widget need only one crop.
+    # Keep the same context, whole-text expansion and final coverage checks.
     if len(contours) > 64:
-        return Plan(None, "many")
-    regions = merge_boxes([box for item in contours if (box := clip(cv2.boundingRect(item), size, config.context))])
+        box = clip(cv2.boundingRect(expanded), size, config.context)
+        if not box or box[2] * box[3] >= changes.size * config.max_area:
+            return Plan(None, "many")
+        regions = [box]
+    else:
+        regions = merge_boxes([box for item in contours if (box := clip(cv2.boundingRect(item), size, config.context))])
 
     # Absorb whole known OCR blocks touched by a crop, including their edges.
     remaining = [clip(text.bounds, size, 8) for text in texts]

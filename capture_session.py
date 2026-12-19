@@ -1,29 +1,38 @@
 import ctypes
+import logging
 import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass, replace
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import perf_counter
 from typing import Literal
 
 import cv2
+import numpy as np
 from mss import MSS, ScreenShotError
 from mss.models import Monitor
 
-from capture import DXCAM_TARGET_FPS, DxcamCapture, capture_bgr, capture_region, capture_source, select_monitor
+from capture import (DXCAM_TARGET_FPS, DxcamCapture, capture_bgr, capture_region, capture_source,
+                     dominant_move_shift, select_monitor)
 from change_detection import Rectangle
 from config import OcrConfig, OcrDevice
 from coverage_diagnostics import configured_diagnostics
 from masking import MaskPolicy, require_box
 from metrics import FpsMeter
+from notification_shield import detect_notification_boxes
+from ocr import Image
 from ocr_worker import OcrWorker
-from regional import RegionalConfig
+from regional import Plan, RegionalConfig
 from safe_frame import CaptureSource, FrameState, SafeFrameManager, SafeOutput
 from sensitive import intersection_area
 from sensitive_rules import Category, Status
+from uia_fields import UiaFieldMonitor
 from window_capture import WindowCapture, WindowTarget, window_state
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -90,6 +99,7 @@ class SessionView:
     gpu_name: str | None = None
     source: CaptureSource | None = None
     approved_fps: float | None = None
+    interim: SafeOutput | None = None
 
 
 @dataclass(frozen=True)
@@ -116,17 +126,133 @@ class Rehearsal:
     interruption: str | None = None
 
 
+INTERIM_MAX_LAG_S = 0.25
+
+
+def _images_differ(first: Image, second: Image) -> bool:
+    if first is second:
+        return False
+    if first.shape != second.shape or first.dtype != second.dtype:
+        return True
+    if first.flags.c_contiguous and second.flags.c_contiguous:
+        return memoryview(first).cast("B") != memoryview(second).cast("B")
+    return not np.array_equal(first, second)
+
+
+@dataclass(frozen=True)
+class _InterimJob:
+    epoch: int
+    generation: int
+    source: CaptureSource
+    backend: str
+    size: tuple[int, int]
+    policy: MaskPolicy
+    regional: RegionalConfig
+    base_frame_id: int
+    base_captured_at: float
+    base_raw: Image
+    latest_seq: int
+    image: Image
+    observed: float
+    plan: Plan | None
+    snapshot: SafeFrameManager
+
+
+@dataclass(frozen=True)
+class _InterimResult:
+    job: _InterimJob
+    output: SafeOutput | None
+
+
+class _InterimComposer:
+    """Runs at most one interim composition at a time with at most one latest pending input."""
+
+    def __init__(self, wake: Callable[[], None]):
+        self._wake = wake
+        self._lock = Lock()
+        self._ready = Condition(self._lock)
+        self._epoch = 0
+        self._started_seq = 0
+        self._active: _InterimJob | None = None
+        self._pending: _InterimJob | None = None
+        self._result: _InterimResult | None = None
+        self._closed = False
+        self._thread = Thread(target=self._run, name="ssg-interim", daemon=True)
+        self._thread.start()
+
+    @property
+    def epoch(self) -> int:
+        with self._lock:
+            return self._epoch
+
+    def submit(self, job: _InterimJob) -> None:
+        with self._ready:
+            if self._closed or job.epoch != self._epoch:
+                return
+            self._pending = job
+            self._ready.notify()
+
+    def invalidate(self) -> int:
+        with self._ready:
+            self._epoch += 1
+            self._pending = None
+            self._result = None
+            return self._started_seq
+
+    def take_result(self) -> _InterimResult | None:
+        with self._lock:
+            result, self._result = self._result, None
+            return result
+
+    def close(self) -> None:
+        with self._ready:
+            self._closed = True
+            self._epoch += 1
+            self._pending = None
+            self._result = None
+            self._ready.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._ready:
+                while not self._closed and self._pending is None:
+                    self._ready.wait()
+                if self._closed:
+                    return
+                job, self._pending = self._pending, None
+                self._active = job
+                if job.latest_seq > self._started_seq:
+                    self._started_seq = job.latest_seq
+            try:
+                output = job.snapshot.interim_output(job.image, job.observed, job.plan)
+            except Exception:
+                _log.debug("Ara kare birleştirme başarısız (base=%s)", job.base_frame_id, exc_info=True)
+                output = None
+            notify = False
+            with self._ready:
+                self._active = None
+                if not self._closed and job.epoch == self._epoch and output is not None:
+                    self._result = _InterimResult(job, output)
+                    notify = True
+            if notify:
+                self._wake()
+
+
 class CaptureSession:
-    """Runs capture and approval serially, exposing only the latest approved view to Qt."""
+    """Captures the latest image and exposes approved or safely composed pixels to Qt."""
 
     def __init__(self, target_fps: int, ocr: OcrConfig, policy: MaskPolicy, regional: RegionalConfig | None = None,
-                 *, on_request: Callable[[CaptureRequest], None] | None = None, prewarm: bool = False):
+                 *, on_request: Callable[[CaptureRequest], None] | None = None,
+                 on_publish: Callable[[SessionView], None] | None = None, prewarm: bool = False):
         self._period = 1 / target_fps
         self._ocr = ocr
         self._policy = policy
         self._regional = regional
         self._smart_fields = False
+        self._uia_shield = False
+        self._notification_shield = False
         self._on_request = on_request
+        self._on_publish = on_publish
         self._diagnostic = configured_diagnostics()
         self._prewarm = prewarm
         self._lock = Lock()
@@ -142,6 +268,7 @@ class CaptureSession:
         self._hwnd: int | None = None
         self._preview_hwnd: int | None = None
         self._view = SessionView()
+        self._interim_generation = -1
         self._rehearsal: Rehearsal | None = None
         self._thread = Thread(target=self._run, name="ssg-capture")
         self._thread.start()
@@ -167,7 +294,7 @@ class CaptureSession:
             self._hold = "panic" if blackout else "paused"
             self._generation += 1
             self._view = replace(self._view, status=self._hold, output=None if blackout else self._held_output(),
-                                 capture_fps=0, distinct_fps=0, approved_fps=0)
+                                 capture_fps=0, distinct_fps=0, approved_fps=0, interim=None)
         self._wake.set()
 
     def resume(self) -> None:
@@ -176,7 +303,7 @@ class CaptureSession:
                 return
             self._hold = None
             self._generation += 1
-            self._view = replace(self._view, status=self._status())
+            self._view = replace(self._view, status=self._status(), interim=None)
         self._wake.set()
 
     def set_manual_masks(self, source: CaptureSource, boxes: tuple[Rectangle, ...]) -> bool:
@@ -186,7 +313,7 @@ class CaptureSession:
                 return False
             self._manual_source, self._manual_masks = source, regions
             self._generation += 1
-            self._view = replace(self._view, output=None, status=self._status(), approved_fps=None)
+            self._view = replace(self._view, output=None, status=self._status(), approved_fps=None, interim=None)
         self._wake.set()
         return True
 
@@ -210,7 +337,7 @@ class CaptureSession:
     def _replace_policy(self, policy: MaskPolicy) -> None:
         if policy != self._policy:
             self._policy = policy
-            self._view = replace(self._view, output=None, approved_fps=None)
+            self._view = replace(self._view, output=None, approved_fps=None, interim=None)
             self._analysis_changed()
 
     def set_target_fps(self, fps: int) -> None:
@@ -234,7 +361,7 @@ class CaptureSession:
                 return
             self._regional = replace(self._regional, enabled=enabled)
             self._generation += 1
-            self._view = replace(self._view, output=None, status=self._status(), approved_fps=None)
+            self._view = replace(self._view, output=None, status=self._status(), approved_fps=None, interim=None)
         self._wake.set()
 
     def set_motion(self, enabled: bool) -> None:
@@ -243,7 +370,7 @@ class CaptureSession:
                 return
             self._regional = replace(self._regional, motion=enabled)
             self._generation += 1
-            self._view = replace(self._view, output=self._held_output(), status=self._status())
+            self._view = replace(self._view, output=self._held_output(), status=self._status(), interim=None)
         self._wake.set()
 
     def set_visual(self, enabled: bool) -> None:
@@ -252,8 +379,23 @@ class CaptureSession:
                 return
             self._ocr = replace(self._ocr, visual=enabled)
             if enabled:
-                self._view = replace(self._view, output=None)
+                self._view = replace(self._view, output=None, interim=None)
             self._analysis_changed()
+        self._wake.set()
+
+    def set_yolo(self, enabled: bool) -> None:
+        with self._lock:
+            if self._ocr.yolo == enabled:
+                return
+            self._ocr = replace(self._ocr, yolo=enabled)
+            if enabled:
+                self._view = replace(self._view, output=None, interim=None)
+            self._analysis_changed()
+        self._wake.set()
+
+    def set_yolo_categories(self, categories: frozenset[str]) -> None:
+        with self._lock:
+            self._replace_policy(replace(self._policy, yolo_categories=categories))
         self._wake.set()
 
     def set_smart_fields(self, enabled: bool) -> None:
@@ -262,13 +404,29 @@ class CaptureSession:
                 return
             self._smart_fields = enabled
             if enabled:
-                self._view = replace(self._view, output=None)
+                self._view = replace(self._view, output=None, interim=None)
+            self._analysis_changed()
+        self._wake.set()
+
+    def set_uia_shield(self, enabled: bool) -> None:
+        with self._lock:
+            if self._uia_shield == enabled:
+                return
+            self._uia_shield = enabled
+            self._analysis_changed()
+        self._wake.set()
+
+    def set_notification_shield(self, enabled: bool) -> None:
+        with self._lock:
+            if self._notification_shield == enabled:
+                return
+            self._notification_shield = enabled
             self._analysis_changed()
         self._wake.set()
 
     def _analysis_changed(self) -> None:
         self._generation += 1
-        self._view = replace(self._view, output=self._held_output(), status=self._status())
+        self._view = replace(self._view, output=self._held_output(), status=self._status(), interim=None)
 
     def set_ocr_device(self, device: OcrDevice) -> None:
         with self._lock:
@@ -276,7 +434,7 @@ class CaptureSession:
                 return
             self._ocr = replace(self._ocr, device=device)
             self._generation += 1
-            self._view = replace(self._view, output=self._held_output(), status=self._status())
+            self._view = replace(self._view, output=self._held_output(), status=self._status(), interim=None)
         self._wake.set()
 
     def set_capture_backend(self, backend: Literal["mss", "dxcam", "auto"]) -> None:
@@ -285,13 +443,16 @@ class CaptureSession:
                 return
             self._capture_backend = backend
             self._generation += 1
-            self._view = replace(self._view, output=self._held_output(), status=self._status(), capture_backend=backend)
+            self._view = replace(self._view, output=self._held_output(), status=self._status(),
+                                 capture_backend=backend, interim=None)
         self._wake.set()
 
     def apply_profile(self, backend: Literal["mss", "dxcam", "auto"], device: OcrDevice,
                       motion: bool, visual: bool, fields: bool, regional: bool,
                       categories: frozenset[Category], *, padding: int, include_invalid: bool, fps: int,
-                      visual_categories: frozenset[str] | None = None) -> None:
+                      visual_categories: frozenset[str] | None = None,
+                      yolo: bool | None = None,
+                      yolo_categories: frozenset[str] | None = None) -> None:
         if fps < 1:
             raise ValueError("Hedef FPS pozitif olmalı.")
         with self._lock:
@@ -299,11 +460,14 @@ class CaptureSession:
             statuses = statuses | {Status.INVALID} if include_invalid else statuses - {Status.INVALID}
             policy = replace(self._policy, categories=categories, padding=padding, statuses=statuses,
                              visual_categories=self._policy.visual_categories if visual_categories is None
-                             else visual_categories)
+                             else visual_categories,
+                             yolo_categories=self._policy.yolo_categories if yolo_categories is None
+                             else yolo_categories)
             self._period = 1 / fps
             self._policy = policy
             self._capture_backend = backend
-            self._ocr = replace(self._ocr, device=device, visual=visual)
+            self._ocr = replace(self._ocr, device=device, visual=visual,
+                                yolo=self._ocr.yolo if yolo is None else yolo)
             self._smart_fields = fields
             if self._regional is not None:
                 self._regional = replace(self._regional, enabled=regional, motion=motion)
@@ -319,7 +483,18 @@ class CaptureSession:
 
     def snapshot(self) -> SessionView:
         with self._lock:
-            return self._view
+            view = self._view
+            if (view.interim is not None and (
+                    self._interim_generation != self._generation
+                    or self._hold is not None
+                    or view.status != "running"
+                    or view.output is None
+                    or view.output.frame_id is None
+                    or view.output.failure is not None
+                    or view.output.state in (FrameState.FAILED, FrameState.STALE)
+                    or view.interim.frame_id != view.output.frame_id)):
+                return replace(view, interim=None)
+            return view
 
     def arm_rehearsal(self) -> bool:
         with self._lock:
@@ -362,11 +537,31 @@ class CaptureSession:
                  capture_backend: str = "mss", capture_fallback: bool = False,
                  distinct_fps: float | None = None, capture_count: int = 0, distinct_count: int = 0,
                  model_state: str = "waiting", gpu_name: str | None = None,
-                 source: CaptureSource | None = None, approved_fps: float | None = None) -> bool:
+                 source: CaptureSource | None = None, approved_fps: float | None = None,
+                 interim: SafeOutput | None = None) -> bool:
         output = manager.output() if manager else None
         error = {"source": "kaynak", "capture": "yakalama", "failed": "oturum"}.get(status)
         if status == "running" and output is not None:
             error = output.failure
+        if (interim is not None and (
+                status != "running"
+                or output is None
+                or output.frame_id is None
+                or output.failure is not None
+                or output.state in (FrameState.FAILED, FrameState.STALE)
+                or interim.frame_id != output.frame_id
+                or interim.captured_at is None
+                or output.captured_at is None
+                or interim.captured_at <= output.captured_at
+                or interim.published_at is None
+                or not isinstance(interim.image, np.ndarray)
+                or interim.image.dtype != np.uint8
+                or interim.image.ndim != 3
+                or interim.image.shape[2] != 3
+                or interim.image.flags.writeable
+                or not interim.image.flags.c_contiguous)):
+            interim = None
+        published_view = None
         with self._lock:
             if generation == self._generation and self._hold is None and not self._exit.is_set():
                 last_error = error or self._view.last_error
@@ -375,7 +570,9 @@ class CaptureSession:
                 self._view = SessionView(output, capture_fps, status, last_error,
                                          ocr_device, ocr_fallback, capture_backend, capture_fallback,
                                          distinct_fps, capture_count, distinct_count, model_state, gpu_name,
-                                         source, approved_fps)
+                                         source, approved_fps, interim)
+                self._interim_generation = generation
+                published_view = self._view
                 sample = self._rehearsal
                 if (status == "running" and sample and sample.generation == generation and not sample.interruption
                         and sample.publication_ms is None and sample.changed_at is not None
@@ -388,7 +585,10 @@ class CaptureSession:
                                               publication_ms=(perf_counter() - sample.changed_at) * 1000,
                                               mask_count=output.metrics.mask_count,
                                               guarded_count=output.metrics.guarded_count)
-                return True
+        if published_view is not None:
+            if self._on_publish is not None:
+                self._on_publish(published_view)
+            return True
         return False
 
     def _blocked(self, region: Rectangle) -> bool:
@@ -423,15 +623,38 @@ class CaptureSession:
         retry_at = 0.0
         next_capture_at = 0.0
         latest = None
+        latest_seq = 0
+        uia_monitor = UiaFieldMonitor()
         needs_scan = False
         monitor_region = None
         last_runtime = None
+        interim = None
+        interim_seq = 0
+        interim_base_id = None
+        interim_submitted_seq = 0
+        verification = None
+        verifier = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgi-approval")
+        composer = _InterimComposer(self._wake.set)
+
+        def clear_interim(*, preserve_started: bool = False, retry_latest: bool = False) -> None:
+            nonlocal interim, interim_seq, interim_base_id, interim_submitted_seq
+            started_seq = composer.invalidate()
+            interim = None
+            interim_seq = 0
+            interim_base_id = None
+            if retry_latest:
+                interim_submitted_seq = max(0, latest_seq - 1)
+            elif preserve_started:
+                interim_submitted_seq = max(interim_submitted_seq, started_seq) if latest is None else started_seq
+            else:
+                interim_submitted_seq = latest_seq
 
         def poll_ocr(captured: float):
             was_gpu = getattr(worker, "device", "cpu") == "gpu"
             completed = worker.poll(frame_id, captured)
             if manager is not None and was_gpu and worker.device == "cpu":
                 manager.invalidate_cache()
+                clear_interim()
             return completed
 
         def close_capture() -> None:
@@ -469,7 +692,7 @@ class CaptureSession:
                     staged_worker.close()
                     staged_worker = staged_ocr = None
                 if ocr != requested_ocr and staged_worker is None:
-                    changed_engine = replace(ocr, visual=requested_ocr.visual) != requested_ocr
+                    changed_engine = replace(ocr, visual=requested_ocr.visual, yolo=requested_ocr.yolo) != requested_ocr
                     # Keep the current approved OCR stream running while RapidOCR warms.
                     if (changed_engine and requested_ocr.device == "rapid" and choice is not None
                             and hold is None and displayed and getattr(worker, "ready", False)
@@ -496,6 +719,7 @@ class CaptureSession:
                         manager.policy = policy
                         manager.regional = regional
                         manager.visual = ocr.visual
+                        manager.yolo = ocr.yolo
                         manager.smart_fields = smart_fields
                         manager.restart(published_approval, visible=displayed)
                     meter = FpsMeter()
@@ -503,6 +727,7 @@ class CaptureSession:
                     approved = FpsMeter(max_gap=5)
                     retry_at = 0.0
                     latest, needs_scan, pending = None, False, None
+                    clear_interim()
 
                 if staged_worker is not None:
                     staged_worker.prepare()
@@ -514,6 +739,7 @@ class CaptureSession:
                         if manager is not None:
                             manager.restart(published_approval, visible=displayed)
                         latest, needs_scan, pending = None, False, None
+                        clear_interim()
 
                 target = choice.window if choice is not None else None
                 unavailable = None
@@ -531,14 +757,16 @@ class CaptureSession:
                                 self._manual_source, self._manual_masks = None, ()
                             self._view = replace(self._view, output=None, source=self._manual_source,
                                                  status=unavailable, capture_backend="wgc",
-                                                 capture_fps=0, distinct_fps=0, approved_fps=0)
+                                                 capture_fps=0, distinct_fps=0, approved_fps=0, interim=None)
                     close_capture()
                     manager = published_approval = pending = latest = None
                     needs_scan = False
+                    clear_interim()
                     poll_ocr(started)
                     self._wake.wait(.1)
                     continue
                 if choice is None or hold is not None:
+                    clear_interim()
                     if self._prewarm and hold is None and worker.preparing:
                         worker.prepare()
                         poll_ocr(started)
@@ -554,6 +782,7 @@ class CaptureSession:
                 gpu_requested = ocr.device != "cpu"
                 status, fps, unique_fps = "running", None, None
                 source = None
+                plan = None
                 try:
                     if target is None:
                         validate = getattr(dxcam, "matches_cached_monitor", None)
@@ -567,6 +796,7 @@ class CaptureSession:
                             window_opened = perf_counter()
                         size = window.size
                         if not size:
+                            clear_interim()
                             status = "window_capture" if started - window_opened > 2 else "starting"
                             self._publish(generation, None, status, capture_backend=backend, source=pinned_source)
                             self._wake.wait(.05)
@@ -575,6 +805,7 @@ class CaptureSession:
                         source = CaptureSource(target.hwnd, bounds, bounds, window=True)
                         if pinned_source is not None and pinned_source != source:
                             # A browser may reflow content when resized. Old manual coordinates cannot follow it.
+                            clear_interim()
                             self._publish(generation, None, "window_resize_mask", capture_backend=backend,
                                           source=pinned_source)
                             manager = published_approval = pending = latest = None
@@ -589,6 +820,7 @@ class CaptureSession:
                     close_capture()
                     manager = published_approval = pending = latest = None
                     needs_scan = False
+                    clear_interim()
                     status = "window_capture"
                     if isinstance(error, (ImportError, TypeError)):
                         unsupported_window = target
@@ -600,6 +832,7 @@ class CaptureSession:
                         if generation == self._generation:
                             self._manual_source, self._manual_masks = None, ()
                     published_approval = None
+                    clear_interim()
                     if manager is not None:
                         manager.change_source(None)
                         manager.fail("kaynak")
@@ -607,7 +840,7 @@ class CaptureSession:
                     if manager is None:
                         manager = SafeFrameManager(source, policy, ocr_scale=ocr.scale,
                                                    regional=regional, visual=ocr.visual, smart_fields=smart_fields,
-                                                   diagnostic=self._diagnostic)
+                                                   yolo=ocr.yolo, diagnostic=self._diagnostic)
                     if manager.source != source:
                         if target is None:
                             close_capture()
@@ -618,12 +851,32 @@ class CaptureSession:
                         approved = FpsMeter(max_gap=5)
                         retry_at = 0.0
                         latest, needs_scan, pending = None, False, None
+                        clear_interim()
                     with self._lock:
                         if generation == self._generation:
                             if self._manual_source != source:
                                 self._manual_source, self._manual_masks = None, ()
                             manager.manual_masks = self._manual_masks
+                        uia_enabled = self._uia_shield
+                        notif_enabled = self._notification_shield
+                        exclude_hwnds = frozenset(h for h in (self._hwnd, self._preview_hwnd) if h is not None)
+                    if target is None and (uia_enabled or notif_enabled):
+                        proactive: list[Rectangle] = []
+                        if uia_enabled:
+                            proactive.extend(
+                                hit.bounds for hit in uia_monitor.focused_sensitive(
+                                    source.region, exclude_hwnds=exclude_hwnds)
+                            )
+                        if notif_enabled:
+                            proactive.extend(
+                                detect_notification_boxes(
+                                    source.region, source.monitor_bounds, exclude_hwnds=exclude_hwnds)
+                            )
+                        manager.proactive_masks = tuple(proactive)
+                    else:
+                        manager.proactive_masks = ()
                     if gpu_requested and worker.preparing:
+                        clear_interim()
                         worker.prepare()
                         poll_ocr(started)
                         if worker.preparing:
@@ -653,6 +906,7 @@ class CaptureSession:
                                     dxcam = DxcamCapture(monitor, region)
                                 frame = dxcam.grab()
                             except Exception:
+                                _log.warning("DXcam yakalama başarısız; MSS geri dönüşü yapılıyor.", exc_info=True)
                                 close_capture()
                                 backend, fallback, status = "mss", True, "capture"
                                 manager.fail("yakalama", reset_cache=True)
@@ -677,7 +931,7 @@ class CaptureSession:
                                              and sample.changed_at is None and not sample.interruption
                                              and observed >= sample.armed_at)
                                 changed_pixels = (latest is None or (backend == "dxcam" and not observing)
-                                                  or cv2.norm(frame, latest[0], cv2.NORM_INF) != 0)
+                                                  or _images_differ(frame, latest[0]))
                                 if changed_pixels:
                                     distinct.measure(captured)
                                     if observing and latest is not None:
@@ -690,8 +944,30 @@ class CaptureSession:
                                 # The single pending slot is replaced as soon as the image changes.
                                 if changed_pixels or regional is None or not regional.enabled:
                                     latest = frame, observed, captured, native_ticks
+                                    latest_seq += 1
                                     needs_scan = True
                             fps, unique_fps = meter.rate(captured), distinct.rate(captured)
+                            new_approval = False
+                            if verification is not None and verification[0].done():
+                                future, request, candidate, regional_scan = verification
+                                verification = None
+                                with self._lock:
+                                    current = generation == self._generation and not self._exit.is_set()
+                                if (current and request is pending and request.source == source
+                                        and request.backend == backend):
+                                    accepted = future.result()
+                                    manager = candidate
+                                    pending = None
+                                    if accepted:
+                                        new_approval = True
+                                        if (published_approval is None
+                                                or _images_differ(manager.approved.image, published_approval.image)):
+                                            approved.measure(manager.approved.published_at)
+                                    else:
+                                        clear_interim(retry_latest=True)
+                                        retry_at = captured + (0 if regional_scan else
+                                                               .15 if manager.retry_pending else .5)
+                                        needs_scan = latest is not None
                             completed = poll_ocr(captured)
                             if completed is not None and pending is not None:
                                 with self._lock:
@@ -700,25 +976,55 @@ class CaptureSession:
                                            and pending.source == source and pending.backend == backend)
                                 if not matches:
                                     manager.fail("OCR")
-                                if not matches or not manager.complete(completed):
+                                candidate = (manager.coverage_snapshot() if matches and verification is None
+                                             and regional and regional.motion and manager.approved is not None else None)
+                                if candidate is not None:
+                                    future = verifier.submit(candidate.complete, completed)
+                                    verification = future, pending, candidate, completed.regional
+                                    future.add_done_callback(lambda _: self._wake.set())
+                                elif not matches or not manager.complete(completed):
                                     # Regional rejection has already invalidated that cache. Try
                                     # a full scan next rather than waiting on the retired plan.
+                                    clear_interim(retry_latest=True)
                                     retry_at = captured + (0 if matches and completed.regional else
                                                            .15 if matches and manager.retry_pending else .5)
                                     needs_scan = latest is not None
-                                elif (approved.count == 0 or published_approval is None
-                                      or cv2.norm(manager.approved.image, published_approval.image, cv2.NORM_INF) != 0):
-                                    approved.measure(manager.approved.published_at)
-                                pending = None
-                            plan = None
-                            if (latest is not None
+                                else:
+                                    new_approval = True
+                                    if (approved.count == 0 or published_approval is None
+                                            or _images_differ(manager.approved.image, published_approval.image)):
+                                        approved.measure(manager.approved.published_at)
+                                if candidate is None:
+                                    pending = None
+                            if new_approval:
+                                clear_interim(preserve_started=True)
+                                if window is not None and (window.finished() or window_state(target) is not None):
+                                    continue
+                                device = worker.device if gpu_requested else "cpu"
+                                if ocr.device == "rapid" and device == "gpu":
+                                    device = "rapid"
+                                if self._publish(generation, manager, status, fps, ocr_device=device,
+                                                 ocr_fallback=gpu_requested and worker.fallback,
+                                                 capture_backend=backend, capture_fallback=fallback,
+                                                 distinct_fps=unique_fps, capture_count=meter.count,
+                                                 distinct_count=distinct.count,
+                                                 model_state="switching" if staged_worker is not None
+                                                 else getattr(worker, "model_state", "waiting"),
+                                                 gpu_name=getattr(worker, "gpu_name", None),
+                                                 source=source or (pinned_source if target else None),
+                                                 approved_fps=approved.rate(perf_counter()), interim=None):
+                                    published_approval = manager.approved
+                                if perf_counter() >= next_capture_at:
+                                    del completed, frame
+                                    continue
+                            if (latest is not None and pending is None
                                     and not worker.busy and not needs_scan and captured >= retry_at
                                     and manager.periodic_scan_due(captured)):
                                 # DXGI emits no new frame for an unchanged desktop. Still run
                                 # the configured full OCR recheck on the last captured pixels.
                                 plan = manager.plan(latest[0], captured)
                                 needs_scan = plan.reason == "periodic"
-                            if not worker.busy and needs_scan and captured >= retry_at:
+                            if pending is None and not worker.busy and needs_scan and captured >= retry_at:
                                 with self._lock:
                                     current = generation == self._generation and not self._exit.is_set()
                                 if not current:
@@ -726,10 +1032,15 @@ class CaptureSession:
                                 assert latest is not None
                                 image, capture_started, capture_finished, native_ticks = latest
                                 if plan is None and (regional is not None or manager.retry_pending):
-                                    plan = manager.plan(image)
+                                    dxgi_shift = (dominant_move_shift(dxcam.last_metadata)
+                                                  if dxcam is not None and hasattr(dxcam, "last_metadata") else None)
+                                    plan = (manager.plan(image, shift_hint=dxgi_shift) if dxgi_shift is not None
+                                            else manager.plan(image))
                                 # A retry may reanalyze the last acquisition. Preserve its capture time.
                                 ident = max(frame_id, submitted_id + 1)
-                                needs_scan = bool(plan and plan.reason == "coverage_retry_wait")
+                                needs_scan = bool(plan and plan.reason in ("coverage_retry_wait", "coverage_retry_exhausted"))
+                                if needs_scan:
+                                    retry_at = captured + .15
                                 if self._diagnostic and plan and plan.reason.startswith("coverage_"):
                                     held = manager.approved
                                     self._diagnostic("retry", frame_id=ident, approved_id=held.frame_id if held else None,
@@ -756,6 +1067,7 @@ class CaptureSession:
                                             self._on_request(pending)
                                     else:
                                         manager.fail("OCR")
+                                        clear_interim()
                                         needs_scan = True
                                         retry_at = captured + .5
                             del completed
@@ -763,11 +1075,13 @@ class CaptureSession:
 
                 if window is not None and (window.finished() or window_state(target) is not None):
                     # Invalidation is handled before the next poll. Never publish across window loss.
+                    clear_interim()
                     continue
                 if status != "running":
                     if status == "blocked" and dxcam is not None:
                         close_capture()
                     latest, needs_scan, pending = None, False, None
+                    clear_interim()
                     poll_ocr(perf_counter())
                     meter.frame_times.clear()
                     distinct.frame_times.clear()
@@ -782,23 +1096,102 @@ class CaptureSession:
                                          configured_ocr=requested_ocr.device, active_ocr=device, ocr_fallback=worker.fallback,
                                          regional=bool(regional and regional.enabled), motion=bool(regional and regional.motion))
                         last_runtime = runtime
+                if status == "running" and manager is not None and source is not None:
+                    ready_interim = composer.take_result()
+                    if ready_interim is not None and ready_interim.output is not None and latest is not None:
+                        job = ready_interim.job
+                        candidate_out = ready_interim.output
+                        with self._lock:
+                            still_current = (generation == self._generation and self._hold is None
+                                             and not self._exit.is_set())
+                        base = manager.approved
+                        now = perf_counter()
+                        lag_ok = (latest_seq <= job.latest_seq
+                                  or ((latest[1] - job.observed) <= INTERIM_MAX_LAG_S
+                                      and (now - job.observed) <= INTERIM_MAX_LAG_S + 0.10))
+                        forward_ok = (interim is None
+                                      or (job.latest_seq > interim_seq and job.observed > interim.captured_at))
+                        if (still_current and job.generation == generation and job.source == source
+                                and job.backend == backend
+                                and manager.interim_valid_for(job.base_frame_id, source, job.size, policy, regional)
+                                and base is not None and job.observed > base.captured_at
+                                and lag_ok and forward_ok
+                                and candidate_out.frame_id == job.base_frame_id
+                                and candidate_out.captured_at == job.observed
+                                and candidate_out.published_at is not None
+                                and isinstance(candidate_out.image, np.ndarray)
+                                and candidate_out.image.dtype == np.uint8
+                                and candidate_out.image.shape == (job.size[1], job.size[0], 3)
+                                and not candidate_out.image.flags.writeable
+                                and candidate_out.image.flags.c_contiguous
+                                and not np.shares_memory(candidate_out.image, job.image)
+                                and not np.shares_memory(candidate_out.image, job.base_raw)):
+                            interim = candidate_out
+                            interim_seq = job.latest_seq
+                            interim_base_id = job.base_frame_id
+                    if interim is not None and (
+                            latest is None or interim_base_id is None
+                            or not manager.interim_valid_for(interim_base_id, source, source.size, policy, regional)
+                            or manager.approved is None or interim.captured_at <= manager.approved.captured_at):
+                        interim = None
+                        interim_seq = 0
+                        interim_base_id = None
+                    if latest is not None and latest_seq > interim_submitted_seq:
+                        snapshot = manager.interim_snapshot()
+                        if (snapshot is not None and snapshot.approved is not None
+                                and snapshot.approved.raw is not None
+                                and latest[1] > snapshot.approved.captured_at
+                                and snapshot.approved.raw.shape == latest[0].shape
+                                and source.size == (latest[0].shape[1], latest[0].shape[0])):
+                            raw_frame = latest[0]
+                            if raw_frame.flags.writeable or not raw_frame.flags.owndata:
+                                snap_image = raw_frame.copy()
+                                snap_image.setflags(write=False)
+                            else:
+                                snap_image = raw_frame
+                            hint_plan = (plan if plan is not None and plan.shift is not None
+                                         and plan.base_id == snapshot.approved.frame_id else None)
+                            composer.submit(_InterimJob(
+                                epoch=composer.epoch,
+                                generation=generation,
+                                source=source,
+                                backend=backend,
+                                size=source.size,
+                                policy=policy,
+                                regional=regional,
+                                base_frame_id=snapshot.approved.frame_id,
+                                base_captured_at=snapshot.approved.captured_at,
+                                base_raw=snapshot.approved.raw,
+                                latest_seq=latest_seq,
+                                image=snap_image,
+                                observed=latest[1],
+                                plan=hint_plan,
+                                snapshot=snapshot,
+                            ))
+                            interim_submitted_seq = latest_seq
+                else:
+                    clear_interim()
                 if self._publish(generation, manager, status, fps, ocr_device=device,
                                  ocr_fallback=gpu_requested and worker.fallback, capture_backend=backend,
                                  capture_fallback=fallback, distinct_fps=unique_fps, capture_count=meter.count,
                                  distinct_count=distinct.count,
                                  model_state="switching" if staged_worker is not None else getattr(worker, "model_state", "waiting"),
                                  gpu_name=getattr(worker, "gpu_name", None), source=source or (pinned_source if target else None),
-                                 approved_fps=approved.rate(perf_counter()) if status == "running" else 0):
+                                 approved_fps=approved.rate(perf_counter()) if status == "running" else 0,
+                                 interim=interim):
                     published_approval = manager.approved if manager is not None else None
                 period = 1 / DXCAM_TARGET_FPS if backend == "dxcam" else mss_period
                 deadline = next_capture_at if status == "running" else started + max(0.1, period)
                 self._wake.wait(max(0, deadline - perf_counter()))
         except Exception:
+            _log.exception("Yakalama oturumu beklenmeyen hata ile sonlandı.")
             with self._lock:
                 if not self._exit.is_set():
                     self._view = SessionView(status="failed",
                                              last_error="OCR başlatma" if worker is None else "oturum")
         finally:
+            composer.close()
+            verifier.shutdown(wait=False, cancel_futures=True)
             try:
                 close_capture()
             finally:

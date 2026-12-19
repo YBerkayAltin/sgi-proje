@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QPoint, QRect, QSettings, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from capture_session import SessionView, SourceChoice
 from gui import ControlWindow
@@ -149,6 +149,11 @@ class FakeSession:
     def set_visual(self, enabled):
         self.visual = enabled
 
+    def set_yolo(self, enabled):
+        self.yolo = enabled
+        if enabled:
+            self.view = replace(self.view, output=None)
+
     def set_smart_fields(self, enabled):
         self.smart_fields = enabled
 
@@ -171,9 +176,12 @@ class FakeSession:
     def resume(self):
         self.view = replace(self.view, status="starting")
 
-    def apply_profile(self, *preferences, padding, include_invalid, fps, visual_categories=None):
+    def apply_profile(self, *preferences, padding, include_invalid, fps, visual_categories=None,
+                      yolo=None, yolo_categories=None):
         self.preferences = preferences
         self.visual_categories = visual_categories
+        self.yolo = yolo
+        self.yolo_categories = yolo_categories
         self.view = replace(self.view, output=None)
         self.selected_categories = preferences[-1]
         self.mask_options = padding, include_invalid
@@ -184,6 +192,10 @@ class FakeSession:
 
     def set_visual_categories(self, categories):
         self.visual_categories = categories
+
+    def set_yolo_categories(self, categories):
+        self.yolo_categories = categories
+        self.view = replace(self.view, output=None)
 
     def set_categories(self, categories):
         self.selected_categories = categories
@@ -218,6 +230,66 @@ def control(qt):
     yield window, session
     session.alive = False
     window.close()
+
+
+def test_initial_windows_fit_screen_and_tabs_fit_width(control, qt):
+    window, _ = control
+    qt.processEvents()
+    area = window.screen().availableGeometry()
+    assert area.contains(window.frameGeometry())
+    for index in range(window.pages.count()):
+        window.pages.setCurrentIndex(index)
+        qt.processEvents()
+        assert window.pages.currentWidget().horizontalScrollBar().maximum() == 0
+    window.camera_tab.open_presentation()
+    qt.processEvents()
+    assert area.contains(window.camera_tab.presentation.frameGeometry())
+
+
+def test_broadcast_switch_keeps_capture_and_shows_selected_backend(control, qt):
+    window, session = control
+    window.capture_backend.setCurrentIndex(window.capture_backend.findData("dxcam"))
+    for status in ("stopped", "idle_preparing", "starting"):
+        session.view = SessionView(status=status)
+        window.refresh()
+        assert "DXcam" in window.active_capture.text()
+    window.start_capture()
+    window.camera_button.click()
+    qt.processEvents()
+    assert window.camera_tab.isVisible() and window.running
+    assert not window.camera_tab.is_alive()
+    window.screen_button.click()
+    qt.processEvents()
+    assert window.running and not window.camera_tab.isVisible()
+    assert window.add_mask.isVisible() and not window.mask_list.isVisible()
+
+
+def test_navigation_labels_fit_when_selected_at_minimum_width(control, qt):
+    window, _ = control
+    window.resize(window.minimumWidth(), window.height())
+    buttons = window.findChildren(QPushButton, "navigation")
+    assert len(buttons) == window.pages.count()
+    preferred = [button.sizeHint() for button in buttons]
+
+    for button, size in zip(buttons, preferred):
+        button.click()
+        qt.processEvents()
+        assert button.isChecked()
+        assert button.sizeHint() == size
+        assert button.width() >= size.width()
+
+
+def test_start_keeps_toolbar_in_place_on_narrow_window(control, qt):
+    window, _ = control
+    window.resize(window.minimumWidth(), 750)
+    window.start_button.setFocus()
+    qt.processEvents()
+    bar = window.pages.widget(0).horizontalScrollBar()
+    before = bar.value()
+    window.start_button.click()
+    qt.processEvents()
+    assert window.running
+    assert bar.value() == before
 
 
 def test_open_close_and_reopen_share_keeps_session_and_approval(control):
@@ -339,7 +411,7 @@ def test_overview_telemetry_and_failure_notice_belong_to_control_only(control, q
     session.view = replace(session.view, output=replace(output, metrics=replace(output.metrics, guarded_count=1)))
     window.refresh()
     assert window.guarded_count.text() == "1"
-    assert "1 alan, temizlendiği doğrulanana kadar" in window.analysis_notice.text()
+    assert not window.analysis_notice.isVisible()
     qt.processEvents()
     assert window.preview.geometry() == preview_geometry
     session.view = replace(session.view, output=output, last_error=None)
@@ -348,7 +420,7 @@ def test_overview_telemetry_and_failure_notice_belong_to_control_only(control, q
     qt.processEvents()
     assert window.preview.geometry() == preview_geometry
     window.details_button.click()
-    assert window.tabs.currentIndex() == 3
+    assert window.tabs.currentIndex() == 2
 
 
 def test_scroll_tracking_is_optional_and_uses_the_regional_mode(control):
@@ -360,13 +432,12 @@ def test_scroll_tracking_is_optional_and_uses_the_regional_mode(control):
     assert not window.motion.isEnabled() and window.motion_status.text() == "Kapalı"
 
 
-def test_hybrid_controls_are_independent_and_disabled_at_launch(control):
+def test_archived_visual_controls_absent_and_fields_independent(control):
     window, session = control
-    assert not window.visual.isChecked() and not window.smart_fields.isChecked()
-    window.visual.setChecked(True)
+    assert not hasattr(window, "visual") and not hasattr(window, "visual_categories")
+    assert not hasattr(window, "visual_time") and not window.smart_fields.isChecked()
     window.smart_fields.setChecked(True)
-    window.visual.setChecked(False)
-    assert not session.visual and session.smart_fields
+    assert session.smart_fields
 
 
 def test_overlap_status_distinguishes_black_start_and_holding_previous_approval(control):
@@ -375,7 +446,6 @@ def test_overlap_status_distinguishes_black_start_and_holding_previous_approval(
     session.view = SessionView(status="blocked")
     window.refresh()
     assert "ilk onaya kadar siyah" in window.status.text()
-    assert "OCR bazı hassas verileri kaçırabilir" in window.safety_notice.text()
 
     session.view = SessionView(approve(SafeFrameManager(source())), status="blocked")
     window.refresh()
@@ -445,6 +515,8 @@ def test_startup_options_override_saved_profile_without_overwriting_preferences(
 
 def test_stage14_profiles_and_settings_round_trip(qt, tmp_path):
     settings = QSettings(str(tmp_path / "user.ini"), QSettings.Format.IniFormat)
+    settings.setValue("profiles/high/analysis/visual", True)
+    settings.setValue("profiles/high/protection/visualCategories", "private_person")
     choices = [("Ekran 1", SourceChoice(1, "a"))]
     session = FakeSession()
     window = ControlWindow(session, choices, 0, settings=settings)
@@ -453,14 +525,12 @@ def test_stage14_profiles_and_settings_round_trip(qt, tmp_path):
         assert window.reset_profile_button.isHidden()
         assert session.preferences == ("mss", "cpu", False, False, False, True, frozenset(Category))
         for key, flags in (("performance", (True, False, False)), ("balanced", (True, False, True)),
-                           ("high", (False, True, True))):
+                           ("high", (False, False, True))):
             window.profile.setCurrentIndex(window.profile.findData(key))
             assert not window.reset_profile_button.isHidden()
             assert session.preferences == ("dxcam", "gpu", *flags, True, frozenset(Category))
         window.categories[Category.IBAN].setChecked(False)
         assert window.profile.currentData() == "high"
-        window.visual_categories['private_person'].setChecked(False)
-        assert 'private_person' not in session.visual_categories
         assert Category.IBAN not in session.selected_categories
         window.theme.setCurrentIndex(1)
         window.shortcut_keys.setCurrentIndex(1)
@@ -471,7 +541,6 @@ def test_stage14_profiles_and_settings_round_trip(qt, tmp_path):
         window.tabs.setCurrentIndex(1)
         window.protection_profile.setCurrentIndex(window.protection_profile.findData("balanced"))
         assert window.profile.currentData() == "balanced"
-        assert 'private_person' in session.visual_categories
         assert Category.IBAN in session.selected_categories
         assert session.mask_options != (20, True)
         window.categories[Category.EMAIL].setChecked(False)
@@ -489,17 +558,15 @@ def test_stage14_profiles_and_settings_round_trip(qt, tmp_path):
     try:
         assert restored.theme.currentData() == "dark" and not restored.preview_enabled.isChecked()
         assert restored.shortcut_keys.currentText() == "Ctrl+Shift+F11"
-        assert second.preferences == ("dxcam", "gpu", False, True, True, True, frozenset(Category) - {Category.IBAN})
+        assert second.preferences == ("dxcam", "gpu", False, False, True, True, frozenset(Category) - {Category.IBAN})
         assert not restored.running and second.choices == []
         assert settings.value("profiles/high/protection/categories", "", str).split("|").count(Category.IBAN) == 0
         restored.protection_profile.setCurrentIndex(restored.protection_profile.findData("balanced"))
         assert Category.EMAIL not in second.selected_categories and Category.IBAN in second.selected_categories
         restored.profile.setCurrentIndex(restored.profile.findData("high"))
-        assert 'private_person' not in second.visual_categories
         assert second.mask_options == (20, True) and second.target_fps == 24
         restored.reset_profile_button.click()
         assert Category.IBAN in second.selected_categories
-        assert 'private_person' in second.visual_categories
         restored.protection_profile.setCurrentIndex(restored.protection_profile.findData("balanced"))
         assert Category.EMAIL not in second.selected_categories
         restored._restore_defaults()
@@ -718,3 +785,290 @@ def test_clicking_preview_mask_names_its_origin_without_exposing_text(control, q
     assert "@" not in window.preview_note.text()
     window.stop_capture()
     assert "OCR" not in window.preview_note.text()
+
+
+def _synthetic_qr_frame(size=(420, 320), bg=(235, 220, 200)):
+    import cv2
+
+    width, height = size
+    canvas = np.empty((height, width, 3), dtype=np.uint8)
+    canvas[:, :] = bg
+    qr = cv2.QRCodeEncoder_create().encode("https://example.invalid/sgi-gui-qr")
+    scaled = cv2.resize(qr, (145, 145), interpolation=cv2.INTER_NEAREST)
+    canvas[80:225, 130:275] = cv2.cvtColor(scaled, cv2.COLOR_GRAY2BGR)
+    return canvas
+
+
+def test_yolo_controls_profile_persistence_and_reset(qt, tmp_path):
+    from visual_yolo import SCREEN_YOLO_DEFAULTS
+
+    settings = QSettings(str(tmp_path / "yolo_profiles.ini"), QSettings.Format.IniFormat)
+    choices = [("Ekran 1", SourceChoice(1, "a"))]
+    session = FakeSession()
+    window = ControlWindow(session, choices, 0, settings=settings)
+    try:
+        # Defaults: OCR CPU/MSS preserved, YOLOE disabled, all 4 screen classes selected & disabled.
+        assert session.preferences == ("mss", "cpu", False, False, False, True, frozenset(Category))
+        assert not window.yolo.isChecked() and session.yolo is False
+        assert set(window.yolo_categories) == set(SCREEN_YOLO_DEFAULTS)
+        assert session.yolo_categories == SCREEN_YOLO_DEFAULTS
+        assert all(check.isChecked() and not check.isEnabled() for check in window.yolo_categories.values())
+
+        # Enable YOLOE in custom profile and keep only QR selected.
+        window.yolo.setChecked(True)
+        assert session.yolo is True
+        assert all(check.isEnabled() for check in window.yolo_categories.values())
+        for key in ("face", "id_card", "credit_card"):
+            window.yolo_categories[key].setChecked(False)
+        assert session.yolo_categories == frozenset({"qr_code"})
+
+        # Switch to high profile: independent YOLOE settings.
+        window.profile.setCurrentIndex(window.profile.findData("high"))
+        assert not window.yolo.isChecked() and session.yolo is False
+        assert session.yolo_categories == SCREEN_YOLO_DEFAULTS
+        window.yolo.setChecked(True)
+        window.yolo_categories["credit_card"].setChecked(False)
+        assert session.yolo_categories == SCREEN_YOLO_DEFAULTS - {"credit_card"}
+
+        # Switch to balanced: unaffected, then back to custom: QR-only remembered.
+        window.protection_profile.setCurrentIndex(window.protection_profile.findData("balanced"))
+        assert not window.yolo.isChecked() and session.yolo is False
+        window.profile.setCurrentIndex(window.profile.findData("custom"))
+        assert window.yolo.isChecked() and session.yolo is True
+        assert session.yolo_categories == frozenset({"qr_code"})
+
+        # Switch back to high and close to persist settings.
+        window.profile.setCurrentIndex(window.profile.findData("high"))
+        assert window.yolo.isChecked() and session.yolo_categories == SCREEN_YOLO_DEFAULTS - {"credit_card"}
+    finally:
+        session.alive = False
+        window.close()
+
+    # Reload from QSettings and verify persistence + profile reset + global restore.
+    second = FakeSession()
+    restored = ControlWindow(second, choices, 0, settings=settings)
+    try:
+        assert restored.profile.currentData() == "high"
+        assert restored.yolo.isChecked() and second.yolo is True
+        assert second.yolo_categories == SCREEN_YOLO_DEFAULTS - {"credit_card"}
+
+        restored.profile.setCurrentIndex(restored.profile.findData("custom"))
+        assert restored.yolo.isChecked() and second.yolo_categories == frozenset({"qr_code"})
+
+        restored.profile.setCurrentIndex(restored.profile.findData("high"))
+        restored.reset_profile_button.click()
+        assert not restored.yolo.isChecked() and second.yolo is False
+        assert second.yolo_categories == SCREEN_YOLO_DEFAULTS
+        assert all(not check.isEnabled() and check.isChecked() for check in restored.yolo_categories.values())
+
+        # Custom profile stayed intact after resetting high.
+        restored.profile.setCurrentIndex(restored.profile.findData("custom"))
+        assert restored.yolo.isChecked() and second.yolo_categories == frozenset({"qr_code"})
+
+        restored._restore_defaults()
+        assert not restored.yolo.isChecked() and second.yolo is False
+        assert second.yolo_categories == SCREEN_YOLO_DEFAULTS
+    finally:
+        second.alive = False
+        restored.close()
+
+
+def test_yolo_missing_model_or_gpu_shows_clear_status_and_fail_closed_notice(control, monkeypatch, tmp_path):
+    import gui
+    import visual_yolo
+
+    window, session = control
+    window.start_capture()
+    window.open_share()
+
+    # Missing ONNX model warning in Koruma tab when YOLOE is enabled.
+    monkeypatch.setattr(visual_yolo, "YOLO_MODEL", tmp_path / "missing_yoloe.onnx")
+    window.yolo.setChecked(True)
+    assert window.yolo_note.objectName() == "analysisNotice"
+    assert "modeli bulunamadı" in window.yolo_note.text()
+
+    # Model present, but GPU environment missing.
+    fake_model = tmp_path / "yoloe_privacy_seg.onnx"
+    fake_model.write_bytes(b"stub")
+    monkeypatch.setattr(visual_yolo, "YOLO_MODEL", fake_model)
+    monkeypatch.setattr(gui, "gpu_python", lambda: None)
+    monkeypatch.setattr(gui, "rapid_python", lambda: tmp_path / "python.exe")
+    window._update_yolo_note()
+    if os.name == "nt":
+        assert window.yolo_note.objectName() == "analysisNotice"
+        assert "GPU/CUDA" in window.yolo_note.text()
+
+    # Fail-closed notice & last_error on runtime YOLO failure (no prior approved frame -> black share).
+    active = source()
+    manager = SafeFrameManager(active, yolo=True)
+    assert manager.queue(1, perf_counter()) and manager.begin(1)
+    assert not manager.complete(Scan(1, np.full((80, 160, 3), 210, np.uint8), False,
+                                     OcrResult(input_sizes=((160, 80),)), None, yolo=None))
+    failed_out = manager.output()
+    assert failed_out.frame_id is None and failed_out.failure == "YOLO görsel tespit"
+    session.view = SessionView(failed_out, status="running", last_error="YOLO görsel tespit", source=active)
+    window.refresh()
+    assert window.analysis_notice.isVisible()
+    assert "YOLOE görsel koruma başarısız" in window.analysis_notice.text()
+    assert "İlk onaya kadar paylaşım siyah" in window.analysis_notice.text()
+    assert "YOLOE görsel koruma başarısız" in window.last_error.text()
+    assert pixel(window.share, window.share.width() // 2, window.share.height() // 2) == QColor("black")
+
+
+def test_clicking_yolo_qr_mask_in_preview_identifies_origin_and_category(control, qt):
+    from visual_yolo import YoloResult, detect_qr_codes
+
+    window, session = control
+    canvas = _synthetic_qr_frame()
+    hits = detect_qr_codes(canvas)
+    assert len(hits) == 1
+    active = replace(source(size=(420, 320)), window=True)
+    manager = SafeFrameManager(active, MaskPolicy(padding=0), yolo=True)
+    assert manager.queue(1, perf_counter()) and manager.begin(1)
+    assert manager.complete(Scan(1, canvas, False, OcrResult(input_sizes=((420, 320),)), None,
+                                 yolo=YoloResult(1, (420, 320), hits, elapsed_ms=4.0, reused=True)))
+    output = manager.output()
+
+    window.show()
+    window.yolo.setChecked(True)
+    window.start_capture()
+    session.view = SessionView(output, status="running", source=active)
+    window.refresh()
+    qt.processEvents()
+    assert "4 ms" in window.yolo_time.text() and "Önceki sonuç kullanıldı" in window.yolo_time.text()
+
+    canvas_rect = window.preview.image_rect()
+    x, y, w, h = output.masks[0].bounds
+    point = QPoint(canvas_rect.x() + round((x + w / 2) * canvas_rect.width() / 420),
+                   canvas_rect.y() + round((y + h / 2) * canvas_rect.height() / 320))
+    QTest.mouseClick(window.preview, Qt.MouseButton.LeftButton, pos=point)
+    assert "QR kod" in window.preview_note.text()
+    assert "YOLOE görsel koruma" in window.preview_note.text()
+
+
+def test_real_gui_session_qr_protection_end_to_end_offscreen(qt, monkeypatch):
+    from time import monotonic, sleep
+
+    import capture_session as pipeline
+    from config import OcrConfig
+    from visual_yolo import YoloResult, detect_qr_codes
+
+    canvas = _synthetic_qr_frame()
+    expected_hits = detect_qr_codes(canvas)
+    assert len(expected_hits) == 1
+    qr_x, qr_y, qr_w, qr_h = expected_hits[0].bounds
+    qr_cx, qr_cy = qr_x + qr_w // 2, qr_y + qr_h // 2
+
+    fail_yolo = {"enabled": False}
+
+    class QrWorker:
+        device = "cpu"
+        fallback = False
+        preparing = False
+        ready = True
+        model_state = "ready"
+        gpu_name = None
+
+        def __init__(self, config):
+            self.config = config
+            self.job = None
+
+        @property
+        def busy(self):
+            return self.job is not None
+
+        def submit(self, frame_id, captured, image, *_args, **_kwargs):
+            size = image.shape[1::-1]
+            if self.config.yolo:
+                if fail_yolo["enabled"]:
+                    yolo_res = YoloResult(frame_id, size, error="FileNotFoundError")
+                else:
+                    yolo_res = YoloResult(frame_id, size, detect_qr_codes(image), elapsed_ms=2.0)
+            else:
+                yolo_res = None
+            self.job = Scan(frame_id, image.copy(), False, OcrResult(input_sizes=(size,)),
+                            30.0, captured, captured, owns_image=True, yolo=yolo_res)
+            return True
+
+        def poll(self, *_):
+            ready, self.job = self.job, None
+            return ready
+
+        def close(self):
+            pass
+
+    class DummyDesktop:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pipeline, "OcrWorker", QrWorker)
+    monkeypatch.setattr(pipeline, "MSS", DummyDesktop)
+    monkeypatch.setattr(pipeline, "resolve_source",
+                        lambda _c: ({"left": 0, "top": 0, "width": 420, "height": 320, "unique_id": "QR"},) * 2)
+    monkeypatch.setattr(pipeline, "capture_bgr", lambda *_: canvas.copy())
+    monkeypatch.setattr(pipeline, "share_overlaps", lambda *_: False)
+    monkeypatch.setattr("gui.share_overlaps", lambda *_: False)
+
+    def wait_gui(window, predicate):
+        deadline = monotonic() + 4.0
+        while monotonic() < deadline:
+            window.refresh()
+            qt.processEvents()
+            value = predicate()
+            if value:
+                window.refresh()
+                qt.processEvents()
+                return value
+            sleep(0.01)
+        pytest.fail("Offscreen GUI did not reach expected state")
+
+    session = pipeline.CaptureSession(60, OcrConfig(), MaskPolicy(padding=0))
+    window = ControlWindow(session, [("Ekran 1 · Sentetik QR · 420 × 320", SourceChoice(1, "QR"))], 0,
+                           regional_enabled=False, mask_padding=0)
+    try:
+        window.show()
+        window.open_share()
+        window.start_capture()
+
+        # 1. With YOLOE off (default), frame approves without QR mask.
+        first = wait_gui(window, lambda: out if (out := session.snapshot().output) and out.frame_id else None)
+        assert first.metrics.mask_count == 0
+        assert first.image[qr_cy, qr_cx].any() or np.any(first.image[qr_y:qr_y + qr_h, qr_x:qr_x + qr_w] > 0)
+
+        # 2. Enable YOLOE in Koruma tab -> QR is masked in both SafeOutput and ShareWindow.
+        window.tabs.setCurrentIndex(1)
+        window.yolo.setChecked(True)
+        assert window.share._image.isNull()
+        second = wait_gui(window, lambda: out if (out := session.snapshot().output)
+                          and out.frame_id and out.frame_id != first.frame_id else None)
+        assert not second.image[qr_y:qr_y + qr_h, qr_x:qr_x + qr_w].any()
+        assert np.array_equal(second.image[10, 10], np.array([235, 220, 200], dtype=np.uint8))
+        assert any(detail.category == "yolo:qr_code" and detail.origin == "yolo_model" for detail in second.masks)
+        share_rect = window.share.image_rect()
+        share_qr_x = share_rect.x() + round(qr_cx * share_rect.width() / 420)
+        share_qr_y = share_rect.y() + round(qr_cy * share_rect.height() / 320)
+        share_bg_x = share_rect.x() + round(10 * share_rect.width() / 420)
+        share_bg_y = share_rect.y() + round(10 * share_rect.height() / 320)
+        assert pixel(window.share, share_qr_x, share_qr_y) == QColor("black")
+        assert pixel(window.share, share_bg_x, share_bg_y) == QColor(200, 220, 235)
+
+        # 3. Disable YOLOE -> QR mask cleanly clears without coverage failure.
+        window.yolo.setChecked(False)
+        third = wait_gui(window, lambda: out if (out := session.snapshot().output)
+                         and out.frame_id and out.frame_id != second.frame_id else None)
+        assert third.metrics.mask_count == 0
+        assert np.any(third.image[qr_y:qr_y + qr_h, qr_x:qr_x + qr_w] > 0)
+
+        # 4. Enable YOLOE when model/GPU fails -> fail-closed: share stays black, error shown, no raw frame.
+        fail_yolo["enabled"] = True
+        window.yolo.setChecked(True)
+        failed = wait_gui(window, lambda: out if (out := session.snapshot().output)
+                          and out.state == FrameState.FAILED and out.failure == "YOLO görsel tespit" else None)
+        assert failed.frame_id is None
+        assert not failed.image.any()
+        assert pixel(window.share, share_bg_x, share_bg_y) == QColor("black")
+        assert "YOLOE görsel koruma başarısız" in window.analysis_notice.text()
+    finally:
+        session.shutdown()
+        session.join()
+        window.close()

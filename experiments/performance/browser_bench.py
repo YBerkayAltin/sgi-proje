@@ -243,7 +243,7 @@ def run(args):
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         session = capture_session.CaptureSession(
-            SOURCE_FPS, OcrConfig(device=args.device, visual=args.visual), MaskPolicy(),
+            SOURCE_FPS, OcrConfig(device=args.device, visual=False), MaskPolicy(),
             RegionalConfig(motion=args.motion, full_interval=args.full_interval),
         )
         try:
@@ -259,7 +259,7 @@ def run(args):
             server.shutdown()
             http_thread.join()
     return {"size": SIZE, "scope": "synthetic input and headless Chromium canvas", "device": args.device,
-            "motion": args.motion, "visual": args.visual, "smart_fields": args.smart_fields,
+            "motion": args.motion, "visual": False, "smart_fields": args.smart_fields,
             "full_interval": args.full_interval,
             "withheld_ocr_results": dict(held), **result}
 
@@ -270,7 +270,6 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--device", choices=("gpu", "rapid"), default="gpu")
     parser.add_argument("--motion", action="store_true")
-    parser.add_argument("--visual", action="store_true")
     parser.add_argument("--smart-fields", action="store_true")
     parser.add_argument("--full-interval", type=float, default=30)
     print(json.dumps(run(parser.parse_args()), indent=2))

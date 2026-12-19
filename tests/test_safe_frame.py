@@ -240,13 +240,15 @@ def test_only_the_worker_owned_immutable_scan_is_reused_for_raw_coverage(manager
     assert not np.any(manager.output().image[16:28, 18:39])
 
 
-def test_scaled_ocr_coordinates_are_masked_at_source_resolution():
-    manager = SafeFrameManager(SOURCE, MaskPolicy(padding=0), ocr_scale=2)
+@pytest.mark.parametrize("scale", [0.75, 2])
+def test_scaled_ocr_coordinates_are_masked_at_source_resolution(scale):
+    manager = SafeFrameManager(SOURCE, MaskPolicy(padding=0), ocr_scale=scale)
     begin(manager)
     submitted = scan()
+    points = [(18, 16), (38, 16), (38, 27), (18, 27)]
     model_page = {"rec_texts": [TEXT], "rec_scores": [0.9],
-                  "rec_polys": [[(36, 32), (76, 32), (76, 54), (36, 54)]]}
-    ocr = OcrEngine(OcrConfig(scale=2), loader=lambda: lambda _: [model_page])
+                  "rec_polys": [[(x * scale, y * scale) for x, y in points]]}
+    ocr = OcrEngine(OcrConfig(scale=scale), loader=lambda: lambda _: [model_page])
 
     assert manager.complete(replace(submitted, result=ocr.scan(submitted.image)))
 

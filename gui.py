@@ -1,39 +1,63 @@
 from argparse import Namespace
 from datetime import datetime, timedelta
 from importlib.util import find_spec
+import os
+from pathlib import Path
+import sys
 from time import perf_counter
 
 from mss import MSS, ScreenShotError
 from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCloseEvent, QIcon, QPainter
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
                                QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QStyle, QVBoxLayout, QWidget)
 
+from camera_preview_window import CameraControlTab
+from camera_session import CameraPrivacyWorker
 from capture import select_monitor
 from capture_session import CaptureSession, SourceChoice, resolve_source, share_overlaps
 from config import DEFAULTS, SENSITIVE_DEFAULTS, AppConfig, OcrConfig
 from gui_style import CATEGORY_LABELS, PROFILES, control_style
 from gui_tools import PANIC_KEYS, PANIC_KEY_CHOICES, MaskPreview, PanicShortcut, RegionPicker, physical_box, qt_screen
 from masking import DEFAULT_MASKED_STATUSES, MaskPolicy
-from ocr_worker import gpu_python
+from ocr_worker import gpu_python, rapid_python
 from regional import RegionalConfig
 from safe_frame import FrameState
 from sensitive_rules import Category, Status
 from share_window import ShareWindow
 from window_capture import list_windows
-from visual_pii import CLASSES
+import visual_yolo
 
-CONTROL_TITLE = "SensitiveScreenGuard - Kontrol"
+CONTROL_TITLE = "Screen Guard - Kontrol"
 
-VISUAL_LABELS = dict(zip(CLASSES, (
-    "Kişi adı", "E-posta", "Telefon", "Adres", "URL", "Şirket adı", "Depo adı",
-    "Kullanıcı adı", "Kanal adı", "Kimlik bilgisi", "Tarih", "Gizli değer",
-), strict=True))
+YOLO_LABELS = {
+    "qr_code": "QR kod",
+    "face": "Yüz",
+    "id_card": "Kimlik kartı",
+    "credit_card": "Kredi ve banka kartı",
+}
 MASK_ORIGINS = {
     "guarded": "Geçici koruma", "retained": "Önceki kare koruması",
-    "visual_model": "Görsel model tahmini", "input_field": "Akıllı giriş alanı",
+    "yolo_model": "YOLOE görsel koruma",
+    "input_field": "Akıllı giriş alanı", "proactive": "Proaktif kalkan",
     "ocr_or_cache": "OCR", "manual": "Manuel maske",
 }
+
+
+def _yolo_prerequisite_warning() -> str | None:
+    if not visual_yolo.YOLO_MODEL.is_file():
+        return ("Yerel YOLOE modeli bulunamadı (.ocr-models/yolo/yoloe_privacy_seg.onnx). "
+                "YOLOE açıkken kareler güvenlik gereği yayınlanmaz.")
+    if os.name == "nt":
+        if rapid_python() is None and find_spec("onnxruntime") is None:
+            return ("YOLOE için gerekli ONNX Runtime ortamı (.venv-rapid) bulunamadı. "
+                    "YOLOE açıkken kareler güvenlik gereği yayınlanmaz.")
+        torch_lib = Path(sys.prefix) / "Lib/site-packages/torch/lib"
+        has_torch_cuda = torch_lib.is_dir() and all((torch_lib / name).is_file() for name in visual_yolo.CUDA_DLLS)
+        if gpu_python() is None and not has_torch_cuda:
+            return ("YOLOE için gerekli GPU/CUDA ortamı (.venv-gpu) bulunamadı. "
+                    "YOLOE açıkken kareler güvenlik gereği yayınlanmaz.")
+    return None
 
 STATES = {
     FrameState.WAITING: "İlk analiz bekleniyor",
@@ -62,7 +86,7 @@ STATUS = {
 }
 
 OCR_LABELS = {"cpu": "PaddleOCR CPU", "gpu": "PaddleOCR GPU", "auto": "PaddleOCR otomatik",
-              "rapid": "RapidOCR GPU (CUDA, deneysel)"}
+              "rapid": "RapidOCR GPU (CUDA)"}
 
 
 def button(text, action, role=None, icon=None):
@@ -94,12 +118,12 @@ class ControlWindow(QWidget):
     def __init__(self, session: CaptureSession, choices: list[tuple[str, SourceChoice]], selected: int,
                  *, regional_enabled: bool = True, motion_enabled: bool = False, settings: QSettings | None = None,
                  mask_padding: int = SENSITIVE_DEFAULTS.padding, mask_invalid: bool = False, target_fps: int = 30,
-                 initial_profile: str = "custom", startup_overrides: dict[str, int | bool] | None = None):
+                 initial_profile: str = "custom", startup_overrides: dict[str, int | bool] | None = None,
+                 camera_worker: CameraPrivacyWorker | None = None):
         super().__init__()
         self.setObjectName("control")
         self.setWindowTitle(CONTROL_TITLE)
-        self.setMinimumSize(680, 570)
-        self.resize(1160, 760)
+        self._fit_window()
         self.session = session
         self.settings = settings
         self.initial_profile = initial_profile
@@ -120,7 +144,7 @@ class ControlWindow(QWidget):
 
         self.source = QComboBox()
         self.source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.source.setMinimumContentsLength(24)
+        self.source.setMinimumContentsLength(10)
         for name, choice in choices:
             self.source.addItem(name, choice)
         self.source.setCurrentIndex(selected)
@@ -134,10 +158,15 @@ class ControlWindow(QWidget):
         self.motion.setChecked(motion_enabled)
         self.motion.setEnabled(regional_enabled)
         self.motion.toggled.connect(self._motion_changed)
-        self.visual = QCheckBox("Görsel hassas veri tespiti (deneysel)")
-        self.visual.toggled.connect(lambda enabled: self._toggle_analysis(self.session.set_visual, enabled))
-        self.smart_fields = QCheckBox("Akıllı giriş alanı tespiti (deneysel)")
+        self.yolo = QCheckBox("YOLOE görsel koruma (QR, yüz, kimlik, kart)")
+        self.yolo.toggled.connect(self._yolo_changed)
+        self.smart_fields = QCheckBox("Akıllı giriş alanı tespiti")
         self.smart_fields.toggled.connect(lambda enabled: self._toggle_analysis(self.session.set_smart_fields, enabled))
+        self.uia_shield = QCheckBox("Proaktif UIA şifre ve giriş alanı kalkanı")
+        self.uia_shield.toggled.connect(lambda enabled: self._toggle_analysis(self.session.set_uia_shield, enabled))
+        self.notification_shield = QCheckBox("Anlık bildirim kalkanı (toast maskeleme)")
+        self.notification_shield.toggled.connect(
+            lambda enabled: self._toggle_analysis(self.session.set_notification_shield, enabled))
         self.ocr_engine = QComboBox()
         for device, name in OCR_LABELS.items():
             self.ocr_engine.addItem(name, device)
@@ -160,11 +189,11 @@ class ControlWindow(QWidget):
         self.mask_list = QComboBox()
         self.mask_list.setAccessibleName("Manuel maskeler")
         self.mask_list.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.mask_list.setMinimumContentsLength(14)
+        self.mask_list.setMinimumContentsLength(6)
         self.add_mask = button("Maske ekle", lambda: self._arm_mask(-1))
         self.edit_mask = button("Düzenle", lambda: self._arm_mask(self.mask_list.currentIndex()))
         self.remove_mask = button("Kaldır", self._remove_mask)
-        self.clear_masks = button("Tümünü temizle", lambda: self._commit_masks(()))
+        self.clear_masks = button("Tümünü sil", lambda: self._commit_masks(()))
         self.buttons = (self.start_button, self.pause_button, self.stop_button, self.panic_button,
                         self.region_button, self.window_button, self.share_button, self.add_mask,
                         self.edit_mask, self.remove_mask, self.clear_masks)
@@ -192,6 +221,7 @@ class ControlWindow(QWidget):
         self.preview = MaskPreview()
         self.preview.setMinimumHeight(190)
         self.preview.setAccessibleName("Onaylı kare önizlemesi")
+        self.preview.setToolTip("Ayrıntılar için maskeye tıklayın.")
         empty = QVBoxLayout(self.preview)
         empty.addStretch()
         self.preview_empty = label("Önizleme bekleniyor", "emptyPreview")
@@ -200,18 +230,17 @@ class ControlWindow(QWidget):
         empty.addStretch()
         self._mask_detail = ""
         self.preview_note = label("", "muted")
-        self.visual_categories = {key: QCheckBox(name) for key, name in VISUAL_LABELS.items()}
-        for check in self.visual_categories.values():
+        self.yolo_categories = {key: QCheckBox(name) for key, name in YOLO_LABELS.items()}
+        for check in self.yolo_categories.values():
             check.setChecked(True)
-            check.toggled.connect(self._visual_categories_changed)
-        self.visual.toggled.connect(self._enable_visual_categories)
+            check.toggled.connect(self._yolo_categories_changed)
+        self.yolo_note = label("", "muted")
         self.categories = {key: QCheckBox(name) for key, name in CATEGORY_LABELS.items()}
         for check in self.categories.values():
             check.setChecked(True)
             check.toggled.connect(self._category_changed)
 
         self.status = label("", "status")
-        self.safety_notice = label("OCR bazı hassas verileri kaçırabilir. Paylaşmadan önce maskeleri kontrol edin.", "muted")
         self.ocr_time = QLabel()
         self.context_ocr_time = QLabel()
         self.capture_fps = QLabel()
@@ -226,7 +255,7 @@ class ControlWindow(QWidget):
         self.gpu_name = QLabel()
         self.distinct_fps = QLabel()
         self.approved_fps = QLabel()
-        self.visual_time = QLabel()
+        self.yolo_time = QLabel()
         self.last_approved = QLabel()
         self.finding_count = QLabel()
         self.guarded_count = QLabel()
@@ -248,7 +277,7 @@ class ControlWindow(QWidget):
         stats.addRow("Kullanılan GPU", self.gpu_name)
         stats.addRow("Ana OCR süresi", self.ocr_time)
         stats.addRow("Ek bağlam OCR süresi", self.context_ocr_time)
-        stats.addRow("Görsel model işlem süresi", self.visual_time)
+        stats.addRow("YOLOE görsel koruma süresi", self.yolo_time)
         stats.addRow("Yakalama FPS", self.capture_fps)
         stats.addRow("Farklı yakalanan kare FPS", self.distinct_fps)
         stats.addRow("Farklı onaylı paylaşım FPS", self.approved_fps)
@@ -264,16 +293,30 @@ class ControlWindow(QWidget):
 
         self.pages = QStackedWidget()
         self.tabs = self.pages
-        overview = self._tab()
+        broadcast = self._tab()
+        self.broadcast_views = QStackedWidget()
+        self.screen_button = button("Ekran", lambda: self.broadcast_views.setCurrentIndex(0), "sourceTab")
+        self.camera_button = button("Kamera", lambda: self.broadcast_views.setCurrentIndex(1), "sourceTab")
+        for item in (self.screen_button, self.camera_button):
+            item.setCheckable(True)
+            item.setAutoExclusive(True)
+        self.screen_button.setChecked(True)
+        switch = row(self.screen_button, self.camera_button)
+        switch.setSpacing(4)
+        switch.addStretch()
+        broadcast.addLayout(switch)
+        broadcast.addWidget(self.broadcast_views, 1)
+        screen_page = QWidget()
+        self.broadcast_views.addWidget(screen_page)
+        overview = QVBoxLayout(screen_page)
+        overview.setContentsMargins(0, 0, 0, 0)
+        overview.setSpacing(9)
         source_actions = row(source_label)
         source_actions.addWidget(self.source, 1)
         source_actions.addWidget(self.region_button)
         source_actions.addWidget(self.window_button)
         profile_label = QLabel("Profil")
         profile_label.setBuddy(self.profile)
-        source_actions.addSpacing(8)
-        source_actions.addWidget(profile_label)
-        source_actions.addWidget(self.profile)
         overview.addLayout(source_actions)
         session_actions = row(self.start_button, self.pause_button, self.stop_button)
         session_actions.addStretch()
@@ -286,7 +329,9 @@ class ControlWindow(QWidget):
         preview.setSpacing(6)
         heading = row(label("Paylaşım görüntüsü", "section"))
         heading.addStretch()
-        self.details_button = button("Ayrıntılar →", lambda: self.tabs.setCurrentIndex(3), "quiet")
+        heading.addWidget(profile_label)
+        heading.addWidget(self.profile)
+        self.details_button = button("Ayrıntılar →", lambda: self.tabs.setCurrentIndex(2), "quiet")
         heading.addWidget(self.details_button)
         preview.addLayout(heading)
         self.telemetry = QFrame()
@@ -318,6 +363,7 @@ class ControlWindow(QWidget):
         status_area.setFixedHeight(62)
         status_layout = QVBoxLayout(status_area)
         status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(4)
         status_layout.addWidget(self.status)
         self.analysis_notice = label("", "analysisNotice")
         status_layout.addWidget(self.analysis_notice)
@@ -326,60 +372,118 @@ class ControlWindow(QWidget):
         preview.addWidget(self.preview_note)
         masks = QHBoxLayout()
         masks.setSpacing(6)
-        masks.addWidget(self.mask_list, 1)
+        masks.addStretch()
+        masks.addWidget(self.mask_list)
         for action in (self.add_mask, self.edit_mask, self.remove_mask, self.clear_masks):
             masks.addWidget(action)
         preview.addLayout(masks)
         overview.addWidget(card, 1)
-        overview.addWidget(self.safety_notice)
+        self.camera_tab = CameraControlTab(worker=camera_worker)
+        self.broadcast_views.addWidget(self.camera_tab)
         protection = self._tab()
+        protection.setSpacing(8)
         protection.addWidget(label("Koruma", "pageTitle"))
-        profile_options = QFormLayout()
-        profile_options.addRow("Etkin profil", self.protection_profile)
-        protection.addLayout(profile_options)
-        protection.addWidget(label("Otomatik maskeleme kategorileri", "section"))
-        protection.addWidget(label("Devre dışı bıraktığınız kategorideki bilgiler paylaşımda görünebilir.", "muted"))
-        for check in self.categories.values():
-            protection.addWidget(check)
-        protection.addWidget(self.visual)
-        visual_checks = tuple(self.visual_categories.values())
-        for offset in range(0, len(visual_checks), 3):
-            protection.addLayout(row(*visual_checks[offset:offset+3]))
-        protection.addWidget(self.smart_fields)
+
+        def section_card(parent_layout, title: str, subtitle: str | None = None):
+            frame = QFrame()
+            frame.setObjectName("protectionCard")
+            box = QVBoxLayout(frame)
+            box.setContentsMargins(12, 9, 12, 9)
+            box.setSpacing(6)
+            box.addWidget(label(title, "section"))
+            if subtitle:
+                box.addWidget(label(subtitle, "muted"))
+            parent_layout.addWidget(frame)
+            return box
+
+        def protection_card(title: str, subtitle: str | None = None):
+            return section_card(protection, title, subtitle)
+
+        # 1. Profil seçimi
+        profile_card = protection_card("Koruma profili")
+        self.reset_profile_button = button("Profili sıfırla", self._reset_active_profile, "quiet")
+        profile_row = QHBoxLayout()
+        profile_row.setSpacing(8)
+        profile_row.addWidget(self.protection_profile, 1)
+        profile_row.addWidget(self.reset_profile_button)
+        profile_card.addLayout(profile_row)
+
+        # 2. Metin ve kimlik kuralları (OCR)
+        text_card = protection_card(
+            "Metin ve kimlik koruması (OCR)",
+            "Seçilmeyen veriler görünür kalabilir.",
+        )
+        text_actions = QHBoxLayout()
+        text_actions.setSpacing(6)
+        text_actions.addWidget(button("Tümünü seç", lambda: self._set_all_text_categories(True), "quiet"))
+        text_actions.addWidget(button("Temizle", lambda: self._set_all_text_categories(False), "quiet"))
+        text_actions.addStretch()
+        text_card.addLayout(text_actions)
+        text_grid = QGridLayout()
+        text_grid.setHorizontalSpacing(18)
+        text_grid.setVerticalSpacing(6)
+        for idx, check in enumerate(self.categories.values()):
+            text_grid.addWidget(check, idx // 2, idx % 2)
+        text_card.addLayout(text_grid)
+
+        # 3. Görsel nesne koruması (YOLOE + QR)
+        visual_card = protection_card("Görsel nesne koruması")
+        visual_card.addWidget(self.yolo)
+        yolo_grid = QGridLayout()
+        yolo_grid.setContentsMargins(20, 0, 0, 0)
+        yolo_grid.setHorizontalSpacing(18)
+        yolo_grid.setVerticalSpacing(6)
+        for idx, check in enumerate(self.yolo_categories.values()):
+            yolo_grid.addWidget(check, idx // 2, idx % 2)
+        visual_card.addLayout(yolo_grid)
+        visual_card.addWidget(self.yolo_note)
+
+        # 4. Proaktif kalkanlar (0 ms gecikmesiz koruma)
+        shield_card = protection_card("Proaktif kalkanlar")
+        self.uia_shield.setToolTip("Odaklanılan parola, IBAN, TCKN ve kart kutularını yazmaya başlamadan önce maskeler.")
+        self.notification_shield.setToolTip("Sağ kenardan açılan Windows, WhatsApp, Slack, Teams ve e-posta bildirimlerini anında gizler.")
+        self.smart_fields.setToolTip("OCR etiketlerine komşu dolu giriş kutularını geometrik olarak tespit eder.")
+        shield_card.addWidget(self.uia_shield)
+        shield_card.addWidget(self.notification_shield)
+        shield_card.addWidget(self.smart_fields)
+
+        # 5. Maskeleme hassasiyeti
+        mask_card = protection_card("Maskeleme hassasiyeti")
         mask_options = QFormLayout()
+        mask_options.setSpacing(8)
         mask_options.addRow("Maske güvenlik payı", self.mask_padding)
         mask_options.addRow(self.mask_invalid)
-        protection.addLayout(mask_options)
-        self.reset_profile_button = button("Profilin varsayılanlarına dön", self._reset_active_profile)
-        protection.addWidget(self.reset_profile_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        mask_card.addLayout(mask_options)
         protection.addStretch()
+        performance = self._tab()
+        performance.setSpacing(8)
+        performance.addWidget(label("Performans", "pageTitle"))
+        stats_card = section_card(performance, "Canlı sistem ölçümleri")
+        stats.setSpacing(8)
+        stats_card.addLayout(stats)
+        performance.addStretch()
         advanced = self._tab()
+        advanced.setSpacing(8)
         advanced.addWidget(label("Ayarlar", "pageTitle"))
-        advanced.addWidget(label("Yakalama ve analiz", "section"))
-        advanced.addLayout(source_row)
-        advanced.addWidget(label("Görünüm ve tercihler", "section"))
+        capture_card = section_card(advanced, "Yakalama ve analiz")
+        source_row.setSpacing(8)
+        capture_card.addLayout(source_row)
+
+        appearance_card = section_card(advanced, "Görünüm ve kısayollar")
         appearance = QFormLayout()
+        appearance.setSpacing(8)
         appearance.addRow("Tema", self.theme)
         appearance.addRow(self.preview_enabled)
         self.shortcut = None
         self.shortcut_keys = QComboBox()
         self.shortcut_keys.addItems(PANIC_KEY_CHOICES)
-        self.shortcut_scope = QLabel()
+        self.shortcut_scope = label("", "muted")
         appearance.addRow("Acil karartma kısayolu", self.shortcut_keys)
         appearance.addRow("", self.shortcut_scope)
-        advanced.addLayout(appearance)
+        appearance_card.addLayout(appearance)
         advanced.addWidget(button("Varsayılan ayarlara dön", self._restore_defaults),
                            alignment=Qt.AlignmentFlag.AlignLeft)
         advanced.addStretch()
-        performance = self._tab()
-        performance.addWidget(label("Performans", "pageTitle"))
-        self.rehearsal_button = button("Değişimi ölç", self._start_rehearsal)
-        self.rehearsal_result = label("", "muted")
-        self.rehearsal_result.setWordWrap(True)
-        performance.addLayout(row(label("Paylaşım provası", "section"), self.rehearsal_button))
-        performance.addWidget(self.rehearsal_result)
-        performance.addLayout(stats)
-        performance.addStretch()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -387,10 +491,12 @@ class ControlWindow(QWidget):
         header = QFrame()
         header.setObjectName("header")
         navigation = QHBoxLayout(header)
-        navigation.setContentsMargins(14, 5, 14, 5)
-        navigation.setSpacing(7)
-        navigation.addWidget(label("SGI", "title"))
-        navigation.addSpacing(8)
+        navigation.setContentsMargins(10, 5, 10, 5)
+        navigation.setSpacing(4)
+        title = label("Screen Guard", "title")
+        title.setWordWrap(False)
+        navigation.addWidget(title)
+        navigation.addSpacing(4)
         pages = []
         def select_page(index):
             self.pages.setCurrentIndex(index)
@@ -400,7 +506,7 @@ class ControlWindow(QWidget):
             for page, item in enumerate(pages):
                 item.setChecked(page == index)
 
-        for index, name in enumerate(("Canlı izleme", "Koruma", "Ayarlar", "Performans")):
+        for index, name in enumerate(("Yayın", "Koruma", "Performans", "Ayarlar")):
             item = button(name, lambda checked=False, page=index: select_page(page), "navigation")
             item.setCheckable(True)
             navigation.addWidget(item)
@@ -426,6 +532,7 @@ class ControlWindow(QWidget):
         self.preview.selected.connect(self._mask_selected)
         self.preview.inspected.connect(self._inspect_masks)
         self.tabs.currentChanged.connect(self.refresh)
+        self.broadcast_views.currentChanged.connect(self.refresh)
         app = QApplication.instance()
         for screen in app.screens():
             self._watch_screen(screen)
@@ -489,6 +596,9 @@ class ControlWindow(QWidget):
     def _apply_theme(self):
         dark = self.theme.currentData() == "dark"
         self.setStyleSheet(control_style(dark))
+        for item in self.findChildren(QPushButton, "navigation"):
+            item.ensurePolished()
+            item.setMinimumWidth(item.sizeHint().width())
         for control, symbol in ((self.start_button, QStyle.StandardPixmap.SP_MediaPlay),
                                 (self.pause_button, QStyle.StandardPixmap.SP_MediaPause),
                                 (self.stop_button, QStyle.StandardPixmap.SP_MediaStop)):
@@ -524,13 +634,15 @@ class ControlWindow(QWidget):
             "engines/ocr": "gpu" if preset else "cpu",
             "analysis/regional": True if preset else regional,
             "analysis/motion": preset[1] if preset else motion,
-            "analysis/visual": preset[2] if preset else False,
-            "analysis/fields": preset[3] if preset else False,
+            "analysis/yolo": False,
+            "analysis/fields": preset[2] if preset else False,
+            "analysis/uiaShield": False,
+            "analysis/notificationShield": False,
             "analysis/maskPadding": padding,
             "analysis/maskInvalid": invalid,
             "analysis/targetFps": fps,
             "protection/categories": "|".join(Category),
-            "protection/visualCategories": "|".join(CLASSES),
+            "protection/yoloCategories": "|".join(YOLO_LABELS),
         }
 
     def _profile_values(self):
@@ -539,13 +651,15 @@ class ControlWindow(QWidget):
             "engines/ocr": self.ocr_engine.currentData(),
             "analysis/regional": self.ocr_mode.currentData(),
             "analysis/motion": self.motion.isChecked(),
-            "analysis/visual": self.visual.isChecked(),
+            "analysis/yolo": self.yolo.isChecked(),
             "analysis/fields": self.smart_fields.isChecked(),
+            "analysis/uiaShield": self.uia_shield.isChecked(),
+            "analysis/notificationShield": self.notification_shield.isChecked(),
             "analysis/maskPadding": self.mask_padding.value(),
             "analysis/maskInvalid": self.mask_invalid.isChecked(),
             "analysis/targetFps": self.target_fps.value(),
             "protection/categories": "|".join(key for key in Category if self.categories[key].isChecked()),
-            "protection/visualCategories": "|".join(key for key, check in self.visual_categories.items() if check.isChecked()),
+            "protection/yoloCategories": "|".join(key for key, check in self.yolo_categories.items() if check.isChecked()),
         }
 
     def _apply_profile(self, profile, values):
@@ -558,16 +672,21 @@ class ControlWindow(QWidget):
                 index = box.findData(value)
                 box.setCurrentIndex(max(0, index))
         categories = values["protection/categories"].split("|")
-        visual_categories = frozenset(values["protection/visualCategories"].split("|")) & frozenset(CLASSES)
-        for check, value in ((self.motion, values["analysis/motion"]), (self.visual, values["analysis/visual"]),
-                             (self.smart_fields, values["analysis/fields"]), (self.mask_invalid, values["analysis/maskInvalid"]),
+        yolo_categories = frozenset(values["protection/yoloCategories"].split("|")) & visual_yolo.SCREEN_YOLO_DEFAULTS
+        for check, value in ((self.motion, values["analysis/motion"]),
+                             (self.yolo, values["analysis/yolo"]),
+                             (self.smart_fields, values["analysis/fields"]),
+                             (self.uia_shield, values.get("analysis/uiaShield", False)),
+                             (self.notification_shield, values.get("analysis/notificationShield", False)),
+                             (self.mask_invalid, values["analysis/maskInvalid"]),
                              *((check, key.value in categories) for key, check in self.categories.items())):
             with QSignalBlocker(check):
                 check.setChecked(value)
-        for key, check in self.visual_categories.items():
+        for key, check in self.yolo_categories.items():
             with QSignalBlocker(check):
-                check.setChecked(key in visual_categories)
-        self._enable_visual_categories(self.visual.isChecked())
+                check.setChecked(key in yolo_categories)
+        self._enable_yolo_categories(self.yolo.isChecked())
+        self._update_yolo_note()
         for spin, value in ((self.mask_padding, values["analysis/maskPadding"]), (self.target_fps, values["analysis/targetFps"])):
             with QSignalBlocker(spin):
                 spin.setValue(value)
@@ -576,12 +695,27 @@ class ControlWindow(QWidget):
         self._update_profile_note()
         self._discard_edit()
         self.session.apply_profile(self.capture_backend.currentData(), self.ocr_engine.currentData(),
-                                   self.motion.isChecked(), self.visual.isChecked(), self.smart_fields.isChecked(),
+                                   self.motion.isChecked(), False, self.smart_fields.isChecked(),
                                    regional, self._selected_categories(), padding=self.mask_padding.value(),
                                    include_invalid=self.mask_invalid.isChecked(), fps=self.target_fps.value(),
-                                   visual_categories=visual_categories)
+                                   yolo=self.yolo.isChecked(),
+                                   yolo_categories=yolo_categories)
+        if hasattr(self.session, "set_uia_shield"):
+            self.session.set_uia_shield(self.uia_shield.isChecked())
+        if hasattr(self.session, "set_notification_shield"):
+            self.session.set_notification_shield(self.notification_shield.isChecked())
         self._blank_preview()
         self.share.present(None)
+
+    def _fit_window(self, saved=None):
+        area = self.screen().availableGeometry()
+        limit = area.size() - QSize(32, 64)
+        self.setMinimumSize(QSize(744, 570).boundedTo(limit))
+        preferred = QSize(1200, 820)
+        if isinstance(saved, QSize) and not saved.isEmpty():
+            preferred = saved
+        self.resize(preferred.boundedTo(limit))
+        self.move(area.center() - self.rect().center())
 
     def _load_settings(self):
         prefs = self.settings
@@ -590,7 +724,7 @@ class ControlWindow(QWidget):
             self.theme.setCurrentIndex(1 if prefs.value("ui/theme", "light", str) == "dark" else 0)
             size = prefs.value("ui/size", QSize())
             if isinstance(size, QSize) and size.isValid():
-                self.resize(size.boundedTo(self.screen().availableGeometry().size()))
+                self._fit_window(size)
             self.preview_enabled.setChecked(prefs.value("ui/preview", True, bool))
             keys = prefs.value("ui/panicShortcut", PANIC_KEYS, str)
             if keys in PANIC_KEY_CHOICES:
@@ -648,7 +782,7 @@ class ControlWindow(QWidget):
         self.theme.setCurrentIndex(0)
         self.preview_enabled.setChecked(True)
         self.shortcut_keys.setCurrentText(PANIC_KEYS)
-        self.resize(770, 715)
+        self._fit_window()
         self.refresh()
         self._save_settings()
 
@@ -660,14 +794,62 @@ class ControlWindow(QWidget):
             self._apply_profile(profile, self._profiles[profile])
             self.refresh()
 
-    def _enable_visual_categories(self, enabled):
-        for check in self.visual_categories.values():
+    def _set_all_text_categories(self, checked: bool) -> None:
+        for check in self.categories.values():
+            with QSignalBlocker(check):
+                check.setChecked(checked)
+        self._category_changed()
+
+    def _selected_yolo_categories(self):
+        return frozenset(key for key, check in self.yolo_categories.items() if check.isChecked())
+
+    def _enable_yolo_categories(self, enabled):
+        for check in self.yolo_categories.values():
             check.setEnabled(enabled)
 
-    def _visual_categories_changed(self):
-        selected = frozenset(key for key, check in self.visual_categories.items() if check.isChecked())
+    def _update_yolo_note(self):
+        if not self.yolo.isChecked():
+            role = "muted"
+            text = "Kapalı. Açıldığında seçili görsel öğeler (QR, yüz, kimlik, kart) OCR'a ek olarak maskelenir."
+        else:
+            warning = _yolo_prerequisite_warning()
+            if warning is not None:
+                role = "analysisNotice"
+                text = warning
+            elif not self._selected_yolo_categories():
+                role = "analysisNotice"
+                text = "YOLOE açık ancak seçili görsel kategori yok. En az bir kategori (ör. QR kod) seçin."
+            else:
+                role = "muted"
+                text = ("Etkin. Yerel YOLOE GPU modeli ve QR algılayıcı çalışır; "
+                        "model veya GPU başarısız olursa ham kare yayınlanmaz.")
+        if self.yolo_note.objectName() != role:
+            self.yolo_note.setObjectName(role)
+            style = self.yolo_note.style()
+            style.unpolish(self.yolo_note)
+            style.polish(self.yolo_note)
+        self.yolo.setToolTip(text)
+        self.yolo_note.setText(text)
+        self.yolo_note.setVisible(role == "analysisNotice")
+
+    def _yolo_changed(self, enabled: bool) -> None:
+        self._enable_yolo_categories(enabled)
+        self._update_yolo_note()
         self._discard_edit()
-        self.session.set_visual_categories(selected)
+        self.session.set_yolo(enabled)
+        if enabled:
+            self._blank_preview()
+            self.share.present(None)
+        self.refresh()
+
+    def _yolo_categories_changed(self):
+        selected = self._selected_yolo_categories()
+        self._discard_edit()
+        self._update_yolo_note()
+        self.session.set_yolo_categories(selected)
+        if self.yolo.isChecked():
+            self._blank_preview()
+            self.share.present(None)
         self.refresh()
 
     def _category_changed(self):
@@ -714,6 +896,7 @@ class ControlWindow(QWidget):
         self._discard_edit()
         self._blank_preview()
         self.share.present(None)
+        self.camera_tab.panic()
         if self._picker is not None:
             self._picker.close()
         self.refresh()
@@ -843,16 +1026,20 @@ class ControlWindow(QWidget):
         for number, (x, y, width, height) in enumerate(self._manual, 1):
             self.mask_list.addItem(f"Maske {number} · {width} × {height}")
             self.mask_list.setItemData(number - 1, f"Kaynak pikseli ({x}, {y})", Qt.ItemDataRole.ToolTipRole)
-        if not self._manual:
-            self.mask_list.addItem("Manuel maske yok")
+        for item in (self.mask_list, self.edit_mask, self.remove_mask, self.clear_masks):
+            item.setVisible(bool(self._manual))
 
     def _inspect_masks(self, details):
         descriptions = []
         for detail in details:
             key = detail.category
-            category = (CATEGORY_LABELS.get(key, "") if isinstance(key, Category) else
-                        VISUAL_LABELS.get((key or "").removeprefix("visual:"), ""))
-            source = MASK_ORIGINS[detail.origin]
+            if isinstance(key, Category):
+                category = CATEGORY_LABELS.get(key, "")
+            elif isinstance(key, str) and key.startswith("yolo:"):
+                category = YOLO_LABELS.get(key.removeprefix("yolo:"), key.removeprefix("yolo:"))
+            else:
+                category = ""
+            source = MASK_ORIGINS.get(detail.origin, detail.origin)
             status = " · Doğrulandı" if detail.status == Status.VERIFIED else ""
             descriptions.append(f"{category} · {source}{status}" if category else source)
         self._mask_detail = " / ".join(dict.fromkeys(descriptions))
@@ -866,8 +1053,10 @@ class ControlWindow(QWidget):
             self._preview_registered = False
 
     def _render_preview(self, view):
-        selected = self.tabs.currentIndex() == 0 and self.preview_enabled.isChecked()
+        selected = (self.tabs.currentIndex() == 0 and self.broadcast_views.currentIndex() == 0
+                    and self.preview_enabled.isChecked())
         output = (self._editor_output or view.output) if self.hold == "paused" else view.output
+        recovering = bool(output and output.failure == "Hassas alan kapsamı")
         has_frame = output is not None and output.frame_id is not None and view.source is not None and self.hold != "panic"
         live = self.hold is None and self.running
         try:
@@ -884,26 +1073,23 @@ class ControlWindow(QWidget):
         else:
             self._blank_preview()
         if self._edit_index is not None:
-            note = "Alanı önizleme üzerinde sürükleyin. Paylaşım için Devam et düğmesini kullanın."
+            note = "Alanı sürükleyerek seçin, ardından Devam et’e tıklayın."
         elif not self.preview_enabled.isChecked():
-            note = "Önizleme kapalı. Gelişmiş ayarlardan açabilirsiniz."
+            note = "Önizlemeyi Ayarlar’dan açabilirsiniz."
         elif self.hold == "panic":
             note = "Devam et düğmesine kadar paylaşım siyah kalır."
         elif overlap:
             note = "Canlı önizleme için kontrol penceresini yakalama alanı dışına taşıyın."
-        elif self.hold == "paused":
-            note = "Duraklatıldı. Devam et düğmesi yakalamayı yeniden başlatır."
         else:
-            note = "Yalnızca onaylı kareler gösterilir." if has_frame else "Onaylı kare bekleniyor."
+            note = ""
         if self._mask_detail and self._edit_index is None and allowed:
             note = self._mask_detail
-        elif allowed and self.hold is None:
-            note += " Ayrıntı için maskeye tıklayın."
         self.preview_note.setText(note)
+        self.preview_note.setVisible(bool(note))
         self.preview_empty.setVisible(not allowed)
         self.preview_empty.setText("Önizleme yakalama alanında" if overlap else
                                    "Paylaşım karartıldı" if self.hold == "panic" else "Önizleme bekleniyor")
-        editable = has_frame and selected and self.running
+        editable = has_frame and selected and self.running and not recovering
         self.add_mask.setEnabled(editable)
         self.edit_mask.setEnabled(editable and bool(self._manual))
         for control in (self.mask_list, self.remove_mask, self.clear_masks):
@@ -981,47 +1167,20 @@ class ControlWindow(QWidget):
 
     def _present_share(self) -> None:
         if not self.closing and self.share.isVisible() and not self.share.isMinimized():
-            self.share.present(None if self.hold == "panic" else self.session.snapshot().output)
-
-    def _start_rehearsal(self):
-        self.session.arm_rehearsal()
-        self.refresh()
-
-    def _refresh_rehearsal(self, view):
-        ready = view.status == "running" and view.output is not None and view.output.frame_id is not None
-        self.rehearsal_button.setEnabled(ready)
-        sample = self.session.rehearsal()
-        if self.tabs.currentIndex() != 3:
-            return
-        if sample is None:
-            message = "Onaylı görüntü geldikten sonra ölçümü başlatın ve kaynakta bir sekme değiştirin veya kaydırın."
-        elif sample.interruption:
-            message = sample.interruption
-        elif sample.changed_at is None:
-            message = "Kaynakta piksel değişimi bekleniyor."
-        elif sample.publication_ms is None:
-            age = perf_counter() - sample.changed_at
-            failure = view.last_error
-            message = f"Değişim yakalandı. Yeni kare onayı bekleniyor · {age:.1f} sn"
-            if failure:
-                message += f" · {failure}"
-        else:
-            ocr = f"{sample.ocr_done_ms:.0f} ms" if sample.ocr_done_ms is not None else "OCR çalışmadı"
-            message = (f"İlk değişim → hazır kare {sample.capture_ms:.0f} ms · OCR bitişi {ocr} · "
-                       f"İlk yayın {sample.publication_ms:.0f} ms · {sample.mask_count} maske"
-                       f" · {sample.guarded_count} geçici alan")
-            if (view.output and view.output.metrics and view.output.published_at is not None
-                    and view.output.captured_at is not None and view.output.captured_at >= sample.changed_at):
-                metrics = view.output.metrics
-                message += (f"\nSon yayın: {(view.output.published_at - sample.changed_at) * 1000:.0f} ms"
-                            f" · {metrics.mask_count} maske · {metrics.guarded_count} geçici alan")
-        self.rehearsal_result.setText(message)
+            view = self.session.snapshot()
+            if self.hold == "panic":
+                self.share.present_stream(None, None)
+            else:
+                self.share.present_stream(view.output, view.interim)
+        if not self.closing:
+            self.camera_tab.present_latest()
 
     def refresh(self) -> None:
         if self.closing:
-            if not self.session.is_alive():
+            if not self.session.is_alive() and not self.camera_tab.is_alive():
                 self.close()
             return
+        self.camera_tab.refresh()
         self._sync_share_window()
         view = self.session.snapshot()
         if view.source != self._manual_source:
@@ -1030,9 +1189,8 @@ class ControlWindow(QWidget):
             self._update_mask_list()
         output = None if self.hold == "panic" else view.output
         metrics = output.metrics if output else None
-        self.share.present(output)
+        self.share.present_stream(output, view.interim if self.hold is None else None)
         self._render_preview(view)
-        self._refresh_rehearsal(view)
         choice = self.source.currentData()
         self.region_button.setEnabled(choice is not None and choice.window is None and self._picker is None)
         self.capture_backend.setEnabled(choice is None or choice.window is None)
@@ -1042,7 +1200,9 @@ class ControlWindow(QWidget):
                 state = STATUS["preparing"]
             if output.failure:
                 state += f" ({output.failure})"
-            if output.frame_id is not None and self.running and output.state != FrameState.PROCESSED:
+            if view.interim is not None and self.running:
+                state += " · Doğrulanan bölgeler güncelleniyor"
+            elif output.frame_id is not None and self.running and output.state != FrameState.PROCESSED:
                 age = perf_counter() - output.published_at if output.published_at is not None else 0
                 state += (f" · Son onaylı kare {age:.0f} sn önce alındı" if age >= 3
                           else " · Son onaylı kare gösteriliyor")
@@ -1059,9 +1219,16 @@ class ControlWindow(QWidget):
             state = STATUS["panic"]
         self.status.setText(state)
         self.capture_status.setText("Yakalanıyor" if view.status == "running" else STATUS.get(view.status, "—"))
-        self.active_capture.setText("Windows pencere yakalama" if view.capture_backend == "wgc" else
-                                    "MSS · DXcam kullanılamadı" if view.capture_fallback else
-                                    "DXcam (DXGI)" if view.capture_backend == "dxcam" else "MSS")
+        if view.status in ("stopped", "idle_preparing", "starting", "preparing"):
+            method = ("Windows pencere yakalama" if choice and choice.window
+                      else self.capture_backend.currentText())
+            method += " · Seçili"
+        elif view.capture_fallback:
+            method = "MSS · DXcam kullanılamadı"
+        else:
+            method = {"wgc": "Windows pencere yakalama", "dxcam": "DXcam (DXGI)",
+                      "mss": "MSS", "auto": "Otomatik"}.get(view.capture_backend, "—")
+        self.active_capture.setText(method)
         label = OCR_LABELS[view.ocr_device]
         if view.ocr_fallback:
             label += " · GPU kullanılamadı"
@@ -1081,10 +1248,10 @@ class ControlWindow(QWidget):
                    else f"{main_ms / 1000:.2f} sn" if metrics else "—")
         self.ocr_time.setText(latency)
         self.context_ocr_time.setText(f"{metrics.context_ocr_ms:.0f} ms" if metrics and metrics.context_ocr_ms else "—")
-        visual_time = (f"{metrics.visual_ms:.0f} ms" if metrics and self.visual.isChecked() else "—")
-        if metrics and metrics.visual_reused and self.visual.isChecked():
-            visual_time += " · Önceki sonuç kullanıldı"
-        self.visual_time.setText(visual_time)
+        yolo_time = (f"{metrics.yolo_ms:.0f} ms" if metrics and self.yolo.isChecked() else "—")
+        if metrics and metrics.yolo_reused and self.yolo.isChecked():
+            yolo_time += " · Önceki sonuç kullanıldı"
+        self.yolo_time.setText(yolo_time)
         capture_idle = view.status == "running" and view.capture_backend in ("wgc", "dxcam") and view.capture_fps == 0
         capture_label = ("Görüntü sabit" if capture_idle else
                          f"{view.capture_fps:.1f} FPS" if view.capture_fps is not None else "—")
@@ -1123,22 +1290,20 @@ class ControlWindow(QWidget):
                                  "tespit": "Hassas veri analizi başarısız", "maskeleme": "Maskeleme başarısız",
                                  "Hassas alan kapsamı": "Önceki hassas alan doğrulanamadı",
                                  "Hassas değer konumu": "Hassas değerin satır içindeki konumu doğrulanamadı",
-                                 "Görsel tespit": "Görsel model sonucu doğrulanamadı"}
+                                 "YOLO görsel tespit": "YOLOE görsel koruma başarısız (yerel model veya GPU kullanılamıyor olabilir)"}
         self.last_error.setText(errors.get(view.last_error, "—"))
         self.summary_values["share"].setText(f"{view.approved_fps:.1f}" if view.approved_fps is not None else "—")
         self.summary_values["capture"].setText(capture_label.removesuffix(" FPS"))
         self.summary_values["ocr"].setText(f"{metrics.ocr_ms:.0f} ms" if metrics else "—")
         self.summary_values["age"].setText(self.image_age.text())
         self.summary_values["masks"].setText(str(metrics.mask_count) if metrics else "—")
-        failed = bool(output and output.state == FrameState.FAILED and not self.hold)
+        failed = bool(output and output.failure and not self.hold)
         notice = ""
         if failed:
             reason = errors.get(output.failure, output.failure or "Analiz tamamlanamadı")
             effect = ("Son onaylı görüntü gösteriliyor." if output.frame_id is not None
                       else "İlk onaya kadar paylaşım siyah.")
             notice = f"{reason}. {effect}"
-        elif metrics and metrics.guarded_count and not self.hold:
-            notice = f"{metrics.guarded_count} alan, temizlendiği doğrulanana kadar maskeli tutuluyor."
         self.status.setVisible(not notice)
         self.analysis_notice.setVisible(bool(notice))
         self.analysis_notice.setText(notice)
@@ -1148,6 +1313,12 @@ class ControlWindow(QWidget):
                                      if painted is not None and output and output.captured_at is not None
                                      and output.published_at is not None and painted >= output.published_at else "—")
         self.start_button.setText("Devam et" if self.hold else "Başlat")
+        # Enable the next focus target before disabling Start. Otherwise Qt
+        # scrolls the page to the distant share button on narrow windows.
+        if self.running and self.hold is None:
+            self.pause_button.setEnabled(True)
+            if self.start_button.hasFocus():
+                self.pause_button.setFocus()
         self.start_button.setEnabled((not self.running or self.hold is not None) and self._picker is None
                                      and self.source.currentData() is not None
                                      and self.session.is_alive())
@@ -1166,26 +1337,27 @@ class ControlWindow(QWidget):
             self._blank_preview()
             self.share.present(None)
             self.share.close()
+            self.camera_tab.shutdown()
             self.session.shutdown()
             self.status.setText("Kapatılıyor. Yakalama ve OCR kaynakları serbest bırakılıyor.")
             self.source.setEnabled(False)
             self.ocr_mode.setEnabled(False)
             self.motion.setEnabled(False)
-            self.visual.setEnabled(False)
+            self.yolo.setEnabled(False)
             self.smart_fields.setEnabled(False)
             self.ocr_engine.setEnabled(False)
             self.capture_backend.setEnabled(False)
             self.profile.setEnabled(False)
             self.protection_profile.setEnabled(False)
-            self.rehearsal_button.setEnabled(False)
             self.shortcut_keys.setEnabled(False)
             self.mask_padding.setEnabled(False)
             self.mask_invalid.setEnabled(False)
             self.target_fps.setEnabled(False)
-            for control in (*self.buttons, *self.categories.values(), *self.visual_categories.values()):
+            for control in (*self.buttons, *self.categories.values(),
+                            *self.yolo_categories.values()):
                 control.setEnabled(False)
             self.tabs.setCurrentIndex(0)
-        if self.session.is_alive():
+        if self.session.is_alive() or self.camera_tab.is_alive():
             event.ignore()
         else:
             self._timer.stop()

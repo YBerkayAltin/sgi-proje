@@ -1,7 +1,8 @@
 from collections.abc import Sequence
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
+import logging
 import multiprocessing as mp
 from multiprocessing import spawn
 from multiprocessing.context import SpawnContext, SpawnProcess
@@ -21,6 +22,7 @@ from rapid_adapter import set_cuda_cache
 from regional import contains, region_view, translate, translate_text
 from sensitive import cover
 from visual_pii import MODEL, VisualDetector, VisualResult
+from visual_yolo import YOLO_MODEL as YOLO_MODEL_PATH, YoloDetector, YoloResult
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class Scan:
     evidence_regions: tuple[Rectangle, ...] = ()
     evidence_ms: float = 0.0
     owns_image: bool = False
+    yolo: YoloResult | None = None
 
 
 @dataclass(frozen=True)
@@ -49,13 +52,19 @@ class OcrReply:
     evidence_texts: tuple[OcrText, ...] = ()
     evidence_regions: tuple[Rectangle, ...] = ()
     evidence_ms: float = 0.0
+    yolo: YoloResult | None = None
 
 
 _engine: OcrEngine | None = None
-_last_full: tuple[Image, OcrResult] | None = None
 _visual: VisualDetector | None = None
+_yolo: YoloDetector | None = None
+# Each OCR process accepts one frame at a time. The executor starts its
+# single thread lazily, and every submitted scan is joined before returning.
+_screen_detector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgi-screen")
+_qr_detector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgi-qr")
 _loading = None
 _spawn_lock = Lock()
+_log = logging.getLogger(__name__)
 OCR_JOB_TIMEOUT = 90
 OCR_READY_TIMEOUT = 12
 OCR_CPU_FULL_TIMEOUT = 30
@@ -117,11 +126,15 @@ class _OcrContext(SpawnContext):
 
 
 def _init_process(config: OcrConfig, executable: Path | None = None, loading=None) -> None:
-    global _engine, _loading, _last_full
-    _last_full = None
+    global _engine, _loading
     _loading = loading
     if config.visual and MODEL.is_file():
         set_cuda_cache(MODEL.parent)
+    if config.yolo and YOLO_MODEL_PATH.is_file():
+        set_cuda_cache(YOLO_MODEL_PATH.parent)
+        # Limit CPU contention between OpenCV face/QR scans and GPU OCR.
+        # Only the isolated worker changes its OpenCV pool, never the GUI.
+        cv2.setNumThreads(min(4, cv2.getNumThreads()))
     if executable is not None:
         root = executable.parent.parent
         if Path(sys.prefix).resolve() != root:
@@ -143,26 +156,51 @@ def _scan_visual(frame_id: int, image: Image) -> VisualResult:
             _visual = VisualDetector()
         return _visual.scan(frame_id, image)
     except Exception as error:
+        _log.warning("Görsel PII taraması başarısız (frame=%s): %s", frame_id, type(error).__name__, exc_info=True)
         return VisualResult(frame_id, image.shape[1::-1], error=type(error).__name__)
+
+
+def _scan_yolo(frame_id: int, image: Image, regional: bool = False) -> YoloResult:
+    global _yolo
+    try:
+        if _yolo is None:
+            set_cuda_cache(YOLO_MODEL_PATH.parent)
+            _yolo = YoloDetector()
+        if regional:
+            return _yolo.scan(frame_id, image, qr_executor=_qr_detector)
+        return _yolo.scan(frame_id, image, include_masks=False)
+    except Exception as error:
+        _log.warning("YOLO görsel taraması başarısız (frame=%s): %s", frame_id, type(error).__name__, exc_info=True)
+        return YoloResult(frame_id, image.shape[1::-1], error=type(error).__name__)
 
 
 def _scan(frame_id: int, image: Image, regions: tuple[Rectangle, ...] | None,
           *, prepared: bool = False, visual: bool | None = None,
+          yolo: bool | None = None,
           evidence: tuple[Rectangle, ...] = ()) -> tuple[OcrReply, float]:
     assert _engine is not None
-    if visual is None:
-        visual = _engine.config.visual
-    global _last_full
+    visual = False  # Ignore legacy per-scan RF-DETR requests.
+    if yolo is None:
+        yolo = _engine.config.yolo
     started = perf_counter()
-    cached = _last_full if regions is None and evidence else None
-    if cached is not None and np.array_equal(cached[0], image):
-        # A context retry changes the crop, not the full-frame OCR input.
-        result = replace(cached[1], elapsed_ms=(perf_counter() - started)*1000, prediction_ms=0,
-                         model_load_ms=None, first_prediction_ms=None)
-    else:
-        result = _engine.scan(image, regions, prepared=True) if prepared else _engine.scan(image, regions)
-        if regions is None:
-            _last_full = (image, result) if result.error is None and frame_id >= 0 else None
+    # Load models serially: initializers change DLL paths and import packages.
+    parallel = yolo and _yolo is not None and getattr(_engine, "has_predicted", False)
+    pending = _screen_detector.submit(_scan_yolo, frame_id, image, regions is not None) if parallel else None
+    try:
+        reply = _scan_text(frame_id, image, regions, prepared, visual, evidence, started)
+    finally:
+        # Never allow a failed OCR job to leave work running on the next frame.
+        yolo_result = pending.result() if pending is not None else None
+    if yolo and reply.result.error is None:
+        if pending is None:
+            yolo_result = _scan_yolo(frame_id, image)
+        reply = replace(reply, yolo=yolo_result)
+    return reply, perf_counter()
+
+
+def _scan_text(frame_id, image, regions, prepared, visual, evidence, started) -> OcrReply:
+    assert _engine is not None
+    result = _engine.scan(image, regions, prepared=True) if prepared else _engine.scan(image, regions)
     evidence_texts = ()
     evidence_regions = ()
     evidence_ms = 0.0
@@ -177,22 +215,22 @@ def _scan(frame_id: int, image: Image, regions: tuple[Rectangle, ...] | None,
         result = replace(result, elapsed_ms=result.elapsed_ms + evidence_ms)
     visual_result = _scan_visual(frame_id, image) if visual and result.error is None else None
     return OcrReply(frame_id, result, started, visual=visual_result, evidence_texts=evidence_texts,
-                    evidence_regions=evidence_regions, evidence_ms=evidence_ms), perf_counter()
+                    evidence_regions=evidence_regions, evidence_ms=evidence_ms)
 
 
 def _scan_crop(frame_id: int, image: Image, regions: tuple[Rectangle, ...],
-               origin: tuple[int, int]) -> tuple[OcrReply, float]:
+               origin: tuple[int, int], *, yolo: bool = False) -> tuple[OcrReply, float]:
     dx, dy = origin
     local_regions = tuple(translate(box, (-dx, -dy)) for box in regions)
-    reply, finished = _scan(frame_id, image, local_regions, prepared=True, visual=False)
+    reply, finished = _scan(frame_id, image, local_regions, prepared=True, visual=False, yolo=yolo)
     result = replace(reply.result, texts=tuple(translate_text(text, origin) for text in reply.result.texts),
                      regions=(tuple(translate(box, origin) for box in reply.result.regions)
                               if reply.result.regions is not None else None))
     return replace(reply, result=result), finished
 
 
-def _warm_gpu(visual: bool) -> tuple[OcrReply, float]:
-    # Run both OCR models on local synthetic input before accepting screen work.
+def _warm_gpu(visual: bool, yolo: bool = False) -> tuple[OcrReply, float]:
+    # Run OCR and optional visual/YOLO models on local synthetic input before accepting screen work.
     assert _engine is not None
     name = "CUDA:0"
     if _engine.config.device != "rapid":
@@ -203,9 +241,9 @@ def _warm_gpu(visual: bool) -> tuple[OcrReply, float]:
         _loading.set()
     image = np.full((112, 512, 3), 255, np.uint8)
     cv2.putText(image, "SensitiveScreenGuard", (18, 68), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 2)
-    reply, finished = _scan(-1, image, None, visual=visual)
+    reply, finished = _scan(-1, image, None, visual=visual, yolo=yolo)
     result = replace(reply.result, texts=(), error=reply.result.error or (None if reply.result.texts else "init"))
-    return OcrReply(-1, result, reply.started_at, name, reply.visual), finished
+    return OcrReply(-1, result, reply.started_at, name, reply.visual, yolo=reply.yolo), finished
 
 
 class OcrWorker:
@@ -227,6 +265,8 @@ class OcrWorker:
         self.image: Image | None = None
         self.waiting_for_visual = False
         self.visual_ready = False
+        self.waiting_for_yolo = False
+        self.yolo_ready = False
 
     @property
     def busy(self) -> bool:
@@ -242,7 +282,8 @@ class OcrWorker:
             self.started = perf_counter()
             self.model_state = "preparing"
             self.waiting_for_visual = self.config.visual
-            self._dispatch(_warm_gpu, self.waiting_for_visual)
+            self.waiting_for_yolo = self.config.yolo
+            self._dispatch(_warm_gpu, self.waiting_for_visual, self.waiting_for_yolo)
 
     def _dispatch(self, operation, *args) -> None:
         executable = self.executable if self.device == "gpu" else None
@@ -256,6 +297,7 @@ class OcrWorker:
                                                               self.loading if executable else None))
             self.future = self.executor.submit(operation, *args)
         except Exception:
+            _log.exception("OCR işçi süreci başlatma/gönderme hatası (device=%s)", device)
             self._reset_process(abort=executable is not None)
             self.future = Future()
             self.future.set_result((OcrReply(self.frame_id, OcrResult(error="worker")), perf_counter()))
@@ -274,8 +316,9 @@ class OcrWorker:
         if self.model_state in ("waiting", "unavailable"):
             self.model_state = "loading"
         self.waiting_for_visual = self.config.visual
+        self.waiting_for_yolo = self.config.yolo
         regions = tuple(regions) if regions is not None else None
-        if prepared and regions and not self.waiting_for_visual and not evidence:
+        if prepared and regions and not self.waiting_for_visual and not self.waiting_for_yolo and not evidence:
             width, height = self.image.shape[1::-1]
             if all(min(box[2:]) > 0 and contains((0, 0, width, height), box) for box in regions):
                 x, y, w, h = envelope = cover(regions)
@@ -284,7 +327,8 @@ class OcrWorker:
                     self._dispatch(_scan_crop, frame_id, np.ascontiguousarray(region_view(self.image, envelope)),
                                    regions, (x, y))
                     return True
-        scan = partial(_scan, prepared=prepared, visual=self.waiting_for_visual, evidence=evidence)
+        scan = partial(_scan, prepared=prepared, visual=self.waiting_for_visual,
+                       yolo=self.waiting_for_yolo, evidence=evidence)
         self._dispatch(scan, frame_id, self.image, regions)
         return True
 
@@ -292,8 +336,9 @@ class OcrWorker:
         if self.future is None:
             return None
         visual_start = self.waiting_for_visual and not self.visual_ready
+        yolo_start = self.waiting_for_yolo and not self.yolo_ready
         rapid_start = self.preparing and self.config.device == "rapid"
-        if visual_start or rapid_start:
+        if visual_start or yolo_start or rapid_start:
             timeout = RAPID_WARMUP_TIMEOUT
         elif self.model_state != "ready":
             timeout = OCR_JOB_TIMEOUT
@@ -315,6 +360,7 @@ class OcrWorker:
             if not isinstance(reply, OcrReply) or not isinstance(reply.result, OcrResult):
                 raise ValueError("OCR yanıtı geçersiz.")
         except Exception:
+            _log.exception("OCR işçi yanıtı alınamadı (frame=%s, timeout=%s)", self.frame_id, timed_out)
             self._reset_process(abort=timed_out or self.device == "gpu")
             reply, finished = OcrReply(self.frame_id, OcrResult(error="worker")), perf_counter()
         result = reply.result if reply.frame_id == self.frame_id else OcrResult(error="worker")
@@ -322,6 +368,8 @@ class OcrWorker:
         self.model_state = "ready" if result.error is None else "unavailable"
         if result.error is None and reply.visual is not None and not reply.visual.error:
             self.visual_ready = True
+        if result.error is None and reply.yolo is not None and not reply.yolo.error:
+            self.yolo_ready = True
         if result.error is not None and self.device == "gpu":
             self._reset_process(abort=True)
             self.device, self.fallback, self.ready = "cpu", True, True
@@ -339,7 +387,8 @@ class OcrWorker:
         fps = (self.last_frame_id - self.frame_id) / elapsed if elapsed > 0 else None
         self.image.setflags(write=False)
         scan = Scan(reply.frame_id, self.image, self.regional, result, fps, reply.started_at, finished,
-                    reply.visual, reply.evidence_texts, reply.evidence_regions, reply.evidence_ms, owns_image=True)
+                    reply.visual, reply.evidence_texts, reply.evidence_regions, reply.evidence_ms,
+                    owns_image=True, yolo=reply.yolo)
         self.image = None
         return scan
 
@@ -353,6 +402,7 @@ class OcrWorker:
                 self.executor.shutdown(wait=wait or abort, cancel_futures=True)
                 self.executor = self.context = None
                 self.visual_ready = False
+                self.yolo_ready = False
 
     def close(self) -> None:
         self._reset_process(abort=self.busy, wait=True)

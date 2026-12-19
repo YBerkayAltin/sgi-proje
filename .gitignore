@@ -2,9 +2,12 @@
 .venv/
 .venv-gpu/
 .venv-rapid/
+.venv-webcam/
 .stage11-data/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+HANDOFF_SESSION_*.md
 .ocr-models/
 /.stage*-pytest-*/
 /stage*_dataset/

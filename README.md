@@ -1,6 +1,6 @@
 # SensitiveScreenGuard
 
-SensitiveScreenGuard, Windows masaüstü veya seçili ekran bölgesinde hassas olabilecek yedi veri kategorisini yerel OCR ve doğrulama kurallarıyla maskeler. Qt kontrol paneli, yalnızca onaylı kare çizen bir paylaşım penceresi açar. Bölgesel OCR, doğrulanmış kaydırma, manuel maske, duraklatma, acil karartma ve isteğe bağlı görsel tespit desteklenir. Kareler ve OCR sonuçları bellekte işlenir. **`--ocr` ve `--sensitive` gibi geliştirme önizlemeleri ham ekran içeriğini gösterir. Toplantı uygulamasında `SensitiveScreenGuard - Paylaşılabilir Görüntü` penceresini seçin.**
+SensitiveScreenGuard, Windows masaüstü, seçili bölge veya pencere yakalamada hassas olabilecek yedi metin kategorisini yerel OCR ve doğrulama kurallarıyla, yüz/QR/kimlik/kart görsellerini ise YOLOE ile tek akışta maskeler. Qt kontrol paneli yalnızca onaylı kare çizen ayrı bir paylaşım penceresi açar. Bölgesel OCR, doğrulanmış kaydırma takibi, güvenli ara kare, odaktaki parola alanı ve Windows bildirimleri için anlık maske, manuel maske, duraklatma, acil karartma ve kamera gizliliği (seçili kişi takibi, yerel yüz tanıma, diğer kişileri görünmez yapma ve OBS sanal kamera) desteklenir. Kareler, OCR sonuçları ve yüz verileri yalnızca bellekte işlenir; diske yazılmaz. **`--ocr` ve `--sensitive` gibi geliştirme önizlemeleri ham ekran içeriğini gösterir. Toplantı uygulamasında `SensitiveScreenGuard - Paylaşılabilir Görüntü` penceresini seçin.**
 
 Sürüm ortamı Windows 11, Python 3.11, hazır yerel PaddleOCR modelleri ve PySide6 gerektirir. MSS + PaddleOCR CPU yolunda NVIDIA GPU gerekmez. DXcam ve GPU seçenekleri ilgili yerel ortam ve sürücüyle çalışır. Normal açılış ve model hazırlığı yerel dosyaları kullanır. [Final raporu](stage15_report.md) · [Mimari](docs/architecture.md)
 
@@ -75,6 +75,22 @@ GPU modeli arka planda sentetik girdilerle hazırlanabilir. Ekran yakalama **Ba�
 
 **Maske ekle** ile onaylı önizlemeyi duraklatıp dikdörtgen çizin. **Devam et** yeni kareyi otomatik ve manuel maskelerle onaylar. **Ctrl+Shift+F12** veya **Acil karart** uygulamanın paylaşım penceresini karartır. Paylaşım uygulamasındaki oturum kendi kontrolleriyle sonlandırılır. [Adım adım kullanım](stage14_results/baslatma.md)
 
+## Kamera gizliliği ve sanal kamera
+
+1. **Kamera** sekmesinde kamera numarasını seçip **Başlat**’a basın. Kamera hattı için YOLOE modeli ve ONNX Runtime CUDA gerekir; isteğe bağlı SAM2 takibi ve yerel yüz tanıma (YuNet + SFace ONNX) desteklenir.
+2. Önizlemeden veya kişi listesinden kendinizi seçin. Seçilen kişi YOLO kişi maskeleri ve SAM2 ile izlenir; yüzü yalnızca RAM’e kaydedilir (diske veya loglara yazılmaz). Kişi kadrajdan çıkıp döndüğünde yüzünden yeniden tanınır, yerine başka biri geçerse takip reddedilir. Hedef sıfırlanınca, kamera durunca veya acil karartmada yüz verisi bellekten silinir.
+3. Gerçek arka plan modunda seçilen kişi görünür kalırken kadraja giren diğer kişiler bulanıklaştırılabilir veya temiz arka planla değiştirilerek görünmez hale getirilebilir.
+4. **Sanal kamera → Kurulum** bölümünden gerekirse **OBS Studio’yu indir** ve **Paketi kur** adımlarını tamamlayın. Paket SGI’nin kullandığı Python ortamına kurulur.
+5. **Sanal kamera** kutusunu açın ve görüşme uygulamasında **OBS Virtual Camera** kaynağını seçin. OBS Studio’nun kendi sanal kamera yayını kapalı olmalı.
+
+Sanal kamera çıkışı varsayılan olarak kapalıdır. [pyvirtualcam Windows kurulumu](https://github.com/letmaik/pyvirtualcam#windows)
+
+## Anlık koruma kalkanları ve 1080p tarayıcı ölçümü
+
+- **Parola alanı kalkanı (`uia_fields.py`):** Windows UI Automation ile odaktaki parola/hassas giriş alanı OCR sonucu beklenmeden anında maskelenir.
+- **Bildirim kalkanı (`notification_shield.py`):** Ekrana gelen Windows 11 anlık bildirim pencereleri (toast) algılanıp OCR beklenmeden kapatılır.
+- **1080p tarayıcı ölçümü ([browser_bench_report.md](experiments/performance/browser_bench_report.md)):** Windows 11 ve RTX 5060 Laptop GPU üzerinde 1920×1080 sentetik kaydırma akışında PaddleOCR GPU + hareket takibi onaylı kare hızını **3,25’ten 8,91 kare/sn**’ye çıkardı (tarayıcı gecikmesi p95 **280 ms**, açık hassas veri **0 / 107**). Tam kare kopyasının azaltılmasıyla hız **9,50–10,10 kare/sn**’ye ulaştı (açık hassas veri **0 / 95** ve **0 / 102**).
+
 ## Pencere kaynağı ve paylaşım provası
 
 Pencere yakalamayı Windows ortamına eklemek için aşağıdaki komutu çalıştırın. Kurulu OpenCV Contrib paketi gerekli \`cv2\` modülünü zaten sağladığından ikinci bir OpenCV paketi yüklenmez.
@@ -137,7 +153,7 @@ Tam tarama karşılaştırmasını aynı ekran kaynağı ve ön işleme ile baş
 
 **Kaydırma takibi** bölgesel OCR ile birlikte çalışır. Dikey ve yatay harekette önceki kaynakla bire bir eşleşen alanların OCR bilgisi kullanılabilir. Yeni görünen veya değişen alanlar taranır. Performans ve Dengeli profillerde kaydırma takibi açıktır. [Aşama 12 raporu](stage12_report.md)
 
-**Görsel hassas veri tespiti** Screenpipe v11’i yerel CUDA ile çalıştırır ve geçerli model kutularını OCR maskelerine ekler. **Akıllı giriş alanı tespiti** doğrulanabilen etiketlerin yanındaki veya altındaki dolu giriş kutularını maskeler. İki seçenek de deneysel ve varsayılan olarak kapalıdır. [Aşama 13 raporu](stage13_report.md) · [Yerel model kurulumu](stage13_results/reproduce.md)
+RF-DETR arşivlendi ve çalıştırılamaz. QR kod, yüz ve kart maskelemesi için Koruma sekmesinden YOLOE açılabilir. Akıllı giriş alanı tespiti bağımsızdır.
 
 ### Performans deneyini yeniden çalıştırma
 
