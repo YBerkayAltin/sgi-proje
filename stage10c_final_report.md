@@ -2,7 +2,7 @@
 
 ## Güncel mimari
 
-DXcam ana geliştirme hedefidir. MSS yedek ve varsayılan yakalama motorudur. PaddleOCR CPU ile başlayabilir. GPU seçiminde mevcut batch 6 yapılandırması kullanılır, hata durumunda CPU’ya dönülür. Kullanıcı iki motoru ayrı ayrı seçebilir. Değişiklikler yerel yakalama, OCR, tespit ve PySide6 paylaşım hattı içinde yapıldı. [Aşama 10B raporu](stage10b_report.md) · [Önceki Aşama 10C raporu](stage10c_report.md) · [Dosya bazında değişiklikler](stage10c_final_changes.md)
+DXcam ana geliştirme hedefidir. MSS yedek ve varsayılan yakalama motorudur. PaddleOCR CPU ile başlayabilir. GPU seçiminde mevcut batch 6 yapılandırması kullanılır, hata durumunda CPU’ya dönülür. Kullanıcı iki motoru ayrı ayrı seçebilir. Değişiklikler yerel yakalama, OCR, tespit ve PySide6 paylaşım hattı içinde yapıldı. [Aşama 10B raporu](stage10b_report.md) · [Önceki Aşama 10C raporu](stage10c_report.md)
 
 Yakalama iş parçacığı tek aktif OCR isteği ve en güncel bekleyen kareyi tutar. OCR, yakalanan BGR’nin sahipli bir kopyasıyla ve kare kimliğiyle çalışır. `SafeFrameManager` kaynağı, kareyi, tarama kapsamını ve maske geometrisini denetler. Arayüze salt okunur onaylı çıktı verilir. Onay gelmezse aynı kaynağın son yayını gösterilir. Yeni kaynak ilk onaya kadar siyah başlar.
 

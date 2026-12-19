@@ -6,7 +6,7 @@
 
 - Kaynak ve sunum zinciri · `capture.py`, `capture_session.py`, `gui.py`, `share_window.py`
 - OCR, bölgesel kapsam ve onay · `ocr.py`, `ocr_worker.py`, `regional.py`, `sensitive.py`, `sensitive_rules.py`, `masking.py`, `safe_frame.py`
-- Karşılaştırma ve kaynak kayıtları · [Aşama 10B raporu](stage10b_report.md), [10B değişiklikleri](stage10b_changes.md), [10B ham kayıtları](stage10b_results/), [10A performans raporu](experiments/performance/performance_report.md), [Aşama 9 raporu](stage9_report.md). Ayrıca sentetik düzenekler, ilgili `tests/` modülleri ve yerel DXcam 0.3.0 kaynak kodu incelendi.
+- Karşılaştırma ve kaynak kayıtları · [Aşama 10B raporu](stage10b_report.md), [10B ham kayıtları](stage10b_results/), [10A performans raporu](experiments/performance/performance_report.md), [Aşama 9 raporu](stage9_report.md). Ayrıca sentetik düzenekler, ilgili `tests/` modülleri ve yerel DXcam 0.3.0 kaynak kodu incelendi.
 
 ## Hata A · DXcam + GPU hızlı kaydırma
 
@@ -38,5 +38,5 @@ Yerel DXcam 0.3.0 katmanı kare zaman damgası ve biriken kare sayısını tutuy
 ## Kalan doğrulama
 
 - İki hata grubu ayrı ayrı yeniden oynatılmalı. A vakasında aynı kare kimliği, aynı BGR parmak izi, OCR blokları, tespit ve tarayıcıdaki eşzamanlı maske kapsamı birlikte incelenmeli. B vakasında bölgesel deneme, varsa tam taramaya dönüş ve bağımsız tam tarama ayrı kaydedilmeli.
-- Yeni statik kapsam ve 12 regresyonun karşılıkları [test planında](stage10c_test_plan.md). Değişiklikler [dosya bazında](stage10c_changes.md), mevcut kayıt özeti ve statik bulgular [sonuç dizininde](stage10c_results/).
+- Yeni statik kapsam ve 12 regresyonun karşılıkları [test planında](stage10c_test_plan.md). Kayıt özeti ve statik bulgular [sonuç dizininde](stage10c_results/).
 - Bu aşamada test, model çıkarımı, yakalama, pencere açma, tarayıcı deneyi ve benchmark çalıştırılmadı. DXcam + GPU’da hızlı kaydırma açıklığının çözüldüğü ve performans hedeflerinin karşılandığı doğrulanmadı. Testler için Windows oturumunun açılması ve ayrıca çalışma onayı gerekiyor.

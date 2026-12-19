@@ -288,7 +288,7 @@ Masaüstü deneyi etkileşimli Windows oturumunda Node.js'in yerleşik `WebSocke
 
 ## Aşama 9 performans ve kararlılık ölçümleri
 
-Canlı profilleme, Qt olay döngüsünde kaynak keşfi, yakalama, OCR işçisi, model yükleme, onay, çizim ve tarayıcı gözlemini ayrı ölçer. [Teknik rapor](stage9_report.md) · [Değişiklikler](stage9_changes.md)
+Canlı profilleme, Qt olay döngüsünde kaynak keşfi, yakalama, OCR işçisi, model yükleme, onay, çizim ve tarayıcı gözlemini ayrı ölçer. [Teknik rapor](stage9_report.md)
 
 ```powershell
 .\.venv\Scripts\python.exe stage9_profile.py 'C:\Program Files\Google\Chrome\Application\chrome.exe'
@@ -352,6 +352,10 @@ Final Windows test komutları, veri kapsamı ve başarısız senaryolar [Aşama 
 Testler sentetik karelerle değişim tespitini, OCR koordinatlarını, hassas veri kurallarını, maske piksellerini ve güvenli görüntüye geçişi denetler. Qt testleri siyah başlangıç, yeniden boyutlandırma, kaynak değişimi, eski kare reddi, pencereyi yeniden açma ve kapanışı kapsar. `tests/test_robustness.py` kontrollü OCR hatalarını ve piksel düzeyinde maske kapsamını denetler. `tests/test_ocr_integration.py` yerel CPU modeliyle tam ve bölgesel OCR'dan onaylı maske çıkışına kadar hattı çalıştırır. Model dosyaları hazır değilse gerçek OCR testleri atlanır.
 
 ## Final sınırlamalar ve lisanslar
+
+Projenin kendi kaynak kodu [GNU Affero General Public License sürüm 3](LICENSE) kapsamında dağıtılır. Üçüncü taraf bileşenler ve model ağırlıkları sağlayıcılarının lisanslarına tabidir.
+
+- Ultralytics YOLOE-26 ağırlıkları için [Ultralytics lisans koşulları](https://www.ultralytics.com/license) uygulanır. Meta SAM 2 ağırlıkları [Apache-2.0](https://github.com/facebookresearch/sam2#license) kapsamındadır. Model ağırlıkları bu depoda dağıtılmaz.
 
 - Tek fiziksel monitörde paylaşım penceresi kaynakla çakışırsa geri besleme koruması son onaylı kareyi tutar. Tam monitörü aynı anda kullanmak için paylaşım penceresine ayrı ekran gerekir. Tek ekranla çalışırken ayrılmış bir kaynak bölgesi seçilebilir.
 - OCR küçük veya düşük kontrastlı metni, eksik etiketleri ve yeni biçimleri kaçırabilir. Kategori ayarları ile deneysel görsel modelin kapsamı ayrıdır. Sentetik koşularda gözlenen maske kapsamı tüm ekranlar için güvenlik garantisi vermez.

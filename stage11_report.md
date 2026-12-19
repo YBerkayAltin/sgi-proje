@@ -2,7 +2,7 @@
 
 ## Entegrasyon
 
-RapidOCR 3.10.0, ONNX Runtime GPU 1.26.0 ve yerel PP-OCRv5 Mobile tespit ile Latin tanıma modelleri kullanıldı. RapidOCR kontrol penceresinden deneysel seçenek olarak seçilebiliyor. Sonucu mevcut `OcrEngine` ve OCR işçisi işliyor. Model hatasında aynı kaynak için son onaylı kare tutuluyor, önbellek iptal ediliyor ve PaddleOCR CPU tam taraması gerekiyor. [Değişiklikler](stage11_changes.md) · [Model kaynakları ve SHA-256 değerleri](stage11_results/model_manifest.json)
+RapidOCR 3.10.0, ONNX Runtime GPU 1.26.0 ve yerel PP-OCRv5 Mobile tespit ile Latin tanıma modelleri kullanıldı. RapidOCR kontrol penceresinden deneysel seçenek olarak seçilebiliyor. Sonucu mevcut `OcrEngine` ve OCR işçisi işliyor. Model hatasında aynı kaynak için son onaylı kare tutuluyor, önbellek iptal ediliyor ve PaddleOCR CPU tam taraması gerekiyor. [Model kaynakları ve SHA-256 değerleri](stage11_results/model_manifest.json)
 
 CUDA 12 ve cuDNN 9 DLL’leri mevcut PaddleOCR GPU ortamından yalnızca okunuyor. CUDA profilinde tespit modelinin 768, tanıma modelinin 792 CUDA düğüm çalıştırması görüldü. Tanıma grafiğinde CPU’ya atanmış 6 düğüm çalıştırması da kaydedildi. İlk çıkarımın uzun kısmı CUDA düğümlerinin ilk çalışmasında görüldü. TensorRT sağlayıcı adı ONNX Runtime’da kayıtlıydı. TensorRT’nin gerekli yerel DLL’leri bu ortamda yüklenemediğinden TensorRT veya FP16 ölçümü alınmadı. [CUDA profili](stage11_results/rapid_cuda_profile.json) · [TensorRT kontrolü](stage11_results/tensorrt_probe.json)
 

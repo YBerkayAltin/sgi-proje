@@ -16,7 +16,7 @@ Akıllı giriş alanı tespiti OpenCV kenarları ve kapalı konturlarla etiketin
 
 ## Varsayılanlar
 
-**Görsel hassas veri tespiti** ve **Akıllı giriş alanı tespiti** kontrol penceresinde deneysel ve varsayılan olarak kapalıdır. Modelin tamamlanması etkin hibrit modda kare onayının parçasıdır. OpenCV çözümü yeterli olduğu için UIED ve OmniParser bu aşamada kullanılmadı. Presidio, aynı görev için ek çalışma zamanı bağımlılığı getirdiğinden eklenmedi. [Değişiklik listesi](stage13_changes.md) · [Yeniden üretim](stage13_results/reproduce.md)
+**Görsel hassas veri tespiti** ve **Akıllı giriş alanı tespiti** kontrol penceresinde deneysel ve varsayılan olarak kapalıdır. Modelin tamamlanması etkin hibrit modda kare onayının parçasıdır. OpenCV çözümü yeterli olduğu için UIED ve OmniParser bu aşamada kullanılmadı. Presidio, aynı görev için ek çalışma zamanı bağımlılığı getirdiğinden eklenmedi. [Yeniden üretim](stage13_results/reproduce.md)
 
 ## İlk ölçüm ve canlı paylaşım
 

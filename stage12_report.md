@@ -6,7 +6,7 @@ Kaydırma takibi bölgesel OCR modunda **Kaydırma takibini etkinleştir** seçe
 
 Önceki onaylı ham BGR kare ile yeni kare, adayın önerdiği konumlarda bire bir karşılaştırılır. Yeni görünen şeritler, fark bulunan pikseller ve sınırda kesilen OCR kutuları mevcut bölgesel planlayıcıya gider. Plan daha küçük bir OCR alanı sağladığında, örtüşen alandaki doğrulanmış kutular taşınır. `SafeFrameManager` iş sonucunda kapsamı tekrar denetler, güncel metin ve bağlamdan hassas veri kurallarını çalıştırır ve her önceden maskelenen değerin taşınmış konumunda gerekli maskeyi doğrular. Eski koordinattaki piksel, doğrulanmış gelen bölgeye ait olduğunda veya mevcut zamansal kontroller kabul ettiğinde eski maskeden çıkar. Reddedilen karede son onay tutulur ve tam taramaya dönülür.
 
-Kaynak veya çözünürlük değiştiğinde önbellek sıfırlanır. Takip ve OCR motoru seçimi değiştiğinde aynı kaynağın son onaylı karesi tutulur ve sonraki onay için tam tarama yapılır. Yeni seçenek varsayılan olarak **kapalı**. Kısa canlı deney tek sentetik içerikte yapıldı. [Dosya bazında değişiklikler](stage12_changes.md)
+Kaynak veya çözünürlük değiştiğinde önbellek sıfırlanır. Takip ve OCR motoru seçimi değiştiğinde aynı kaynağın son onaylı karesi tutulur ve sonraki onay için tam tarama yapılır. Yeni seçenek varsayılan olarak **kapalı**. Kısa canlı deney tek sentetik içerikte yapıldı.
 
 ## 720p canlı Chrome karşılaştırması
 
