@@ -256,7 +256,7 @@ Terminalde `model` ilk yükleme süresini, `ilk tahmin` ilk model çağrısını
 | --- | --- | --- |
 | T.C. kimlik numarası | İlk basamak sıfır olamaz. 10. basamak `(7 × tek konumların toplamı − çift konumların toplamı) mod 10` ile bulunur. 11. basamak ilk on basamağın toplamının mod 10 değeridir. | Sağlama doğrulandı |
 | Kart | 13–19 basamağı ve Luhn sağlamasını kontrol eder. Aynı rakamın tekrarından oluşan dizileri ve baştaki sıfırı eler. | Sağlama doğrulandı |
-| TR IBAN | 26 karakteri, ülke kodunu, sağlayıcı kodunun alan biçimini, sıfır rezerv hanesini ve MOD-97 sonucunun `1` olmasını kontrol eder. | Sağlama doğrulandı |
+| IBAN | SWIFT kaydındaki 89 IBAN öneki için ülkeye özgü uzunluk, karakter yapısı ve MOD-97 sonucu kontrol edilir. TR için sıfır rezerv hanesi ve mevcut OCR düzeltme kuralları da uygulanır. | Sağlama doğrulandı |
 | E-posta | Yaygın ASCII kullanıcı adı ve alan adı biçimlerini, nokta ve `@` çevresindeki OCR boşluklarını destekler. | Biçimsel aday |
 | Telefon | `5XX`, `05XX` ve `+90` ile başlayan Türkiye mobil numarası biçimlerini denetler. | Biçimsel aday |
 | Parola | `password`, `passwd`, `pwd`, `parola`, `şifre`, `sifre` ve `secret` gibi etiketlerin yanındaki açık değeri arar. Tanınan parola etiketinin yanındaki düzenli nokta veya yıldız dizisi, dolu bir parola alanı olarak etiketle birlikte kapatılır. Boş alanlar ve metin yer tutucular elenir. | Bağlama dayalı şüphe |
@@ -264,7 +264,9 @@ Terminalde `model` ilk yükleme süresini, `ilk tahmin` ilk model çağrısını
 
 Sağlamalar dizinin matematiksel tutarlılığını gösterir. Adaylar ve şüpheler de sonraki aşamada uygulanacak maskeleme politikasına girdi olabilir. Bu aşama doğrulama için ağ isteği yapmaz. Numara ve önek kuralları için [TCMB IBAN Tebliği](https://www.tcmb.gov.tr/wps/wcm/connect/EN/TCMB%20EN/Bottom%20Menu/IBAN/Communique), [ITU Türkiye numara planı](https://www.itu.int/dms_pub/itu-t/opb/sp/T-SP-OB.1145-2018-OAS-PDF-E.pdf), [GitHub token biçimleri](https://github.blog/changelog/2021-03-04-authentication-token-format-updates/) ve [AWS anahtar önekleri](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html).
 
-Motor (`sensitive.py`) `OcrResult` ile kare kimliği ve boyutunu alır. Yakın kutuları satır içinde soldan sağa sıralar ve iki satırda devam eden değerleri değerlendirir. Etiketli ve hizalı TR IBAN için üç satırı birleştirir ve MOD-97 doğrulaması ister. Etiket ve değer ayrı OCR kutularında olabilir. Eşleşmenin karakter aralığı kaynak OCR bloğuna bağlanır. Tespit kutusu değerin geçtiği tüm blokları kapsar. Aynı bloktaki komşu metin de maskelenebilir.
+Motor (`sensitive.py`) `OcrResult` ile kare kimliği ve boyutunu alır. Yakın kutuları satır içinde soldan sağa sıralar ve iki satırda devam eden değerleri değerlendirir. Etiketli ve hizalı IBAN için üç satırı birleştirir ve MOD-97 doğrulaması ister. Etiket ve değer ayrı OCR kutularında olabilir. Eşleşmenin karakter aralığı kaynak OCR bloğuna bağlanır. Tespit kutusu değerin geçtiği tüm blokları kapsar. Aynı bloktaki komşu metin de maskelenebilir.
+
+QR maskesi içeriği çözmeden uygulanır. Kare sınırında iki konum işareti ve aralarındaki zamanlama çizgisi görülebiliyorsa kısmi kod da maskelenebilir. Önceden tespit edilen bir QR kaydırılırsa birebir piksel eşleşmesi, görünen parçanın maskesini taşıyabilir. İlk karede çok küçük veya tek işaretli parçalar kaçabilir.
 
 `--sensitive-padding` tespit kutusunun her kenarına eklenecek piksel payını ayarlar. Varsayılan `12` piksel, önceki tam ekran ve bölgesel OCR denemesinde gözlenen `9×8` piksel konum farkını dikkate alır. Kutu kaynak kare sınırlarında kırpılır. Aynı konumdaki mükerrer sonuçlar tekilleştirilir. Farklı ekran konumlarındaki tekrarlar ayrı bölgeler olarak tutulur.
 

@@ -420,7 +420,7 @@ def test_overview_telemetry_and_failure_notice_belong_to_control_only(control, q
     qt.processEvents()
     assert window.preview.geometry() == preview_geometry
     window.details_button.click()
-    assert window.tabs.currentIndex() == 2
+    assert window.tabs.currentIndex() == 3
 
 
 def test_scroll_tracking_is_optional_and_uses_the_regional_mode(control):

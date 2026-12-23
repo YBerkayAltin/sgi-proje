@@ -48,15 +48,18 @@ class FaceIdentityVerifier:
         *,
         yunet_path: Path = YUNET_MODEL,
         sface_path: Path = SFACE_MODEL,
-        score_threshold: float = 0.75,
+        score_threshold: float = 0.62,
+        max_gallery_size: int = 8,
     ) -> None:
         self._yunet_path = Path(yunet_path)
         self._sface_path = Path(sface_path)
         self._score_threshold = float(score_threshold)
+        self._max_gallery_size = max(1, int(max_gallery_size))
         self._detector = None
         self._recognizer = None
         self._input_size: tuple[int, int] | None = None
         self._enrolled: np.ndarray | None = None
+        self._gallery: list[np.ndarray] = []
 
     @property
     def available(self) -> bool:
@@ -69,11 +72,18 @@ class FaceIdentityVerifier:
 
     @property
     def enrolled(self) -> bool:
-        return self._enrolled is not None
+        return self._enrolled is not None or bool(self._gallery)
+
+    @property
+    def gallery_size(self) -> int:
+        if self._gallery:
+            return len(self._gallery)
+        return 1 if self._enrolled is not None else 0
 
     def reset(self) -> None:
-        """Wipe the in-memory enrolled face embedding immediately."""
+        """Wipe all in-memory enrolled face embeddings immediately."""
         self._enrolled = None
+        self._gallery.clear()
 
     def _ensure_models(self, size: tuple[int, int]) -> bool:
         if not self.available:
@@ -136,15 +146,54 @@ class FaceIdentityVerifier:
             return None
         return (vec / norm).astype(np.float32, copy=False)
 
+    def _detect_faces_for_boxes(
+        self,
+        image: Image,
+        boxes: list[tuple[int, int, int, int]],
+    ) -> list[np.ndarray]:
+        """Run YuNet on the tight upper-body head ROI when smaller than the full frame."""
+        height, width = image.shape[:2]
+        if boxes and width > 0 and height > 0:
+            pad = 16
+            x0 = width
+            y0 = height
+            x1 = 0
+            y1 = 0
+            for bx, by, bw, bh in boxes:
+                if bw <= 0 or bh <= 0:
+                    continue
+                head_h = max(48, int(round(bh * 0.60)))
+                x0 = min(x0, max(0, bx - pad))
+                y0 = min(y0, max(0, by - pad))
+                x1 = max(x1, min(width, bx + bw + pad))
+                y1 = max(y1, min(height, by + head_h + pad))
+            rw = x1 - x0
+            rh = y1 - y0
+            if min(rw, rh) >= 64 and (rw * rh) < int(width * height * 0.65):
+                roi = np.ascontiguousarray(image[y0:y1, x0:x1])
+                roi_faces = self.detect_faces(roi)
+                if roi_faces:
+                    shifted: list[np.ndarray] = []
+                    for row in roi_faces:
+                        adj = row.copy()
+                        adj[0] += float(x0)
+                        adj[1] += float(y0)
+                        if adj.shape[0] >= 14:
+                            adj[4:14:2] += float(x0)
+                            adj[5:14:2] += float(y0)
+                        shifted.append(adj)
+                    return shifted
+        return self.detect_faces(image)
+
     def extract_embeddings_for_persons(
         self,
         image: Image,
         persons: list[tuple[YoloHit, np.ndarray]],
     ) -> dict[int, np.ndarray]:
-        """Run YuNet once and map each detected face to a unique overlapping person mask."""
+        """Run YuNet on person head ROIs and map each face to a unique overlapping person mask."""
         if not persons or not self.available:
             return {}
-        faces = self.detect_faces(image)
+        faces = self._detect_faces_for_boxes(image, [hit.bounds for hit, _ in persons])
         if not faces:
             return {}
         height, width = image.shape[:2]
@@ -157,9 +206,20 @@ class FaceIdentityVerifier:
             if not (0 <= cx < width and 0 <= cy < height):
                 continue
             owners = [idx for idx, (_, p_mask) in enumerate(persons) if bool(p_mask[cy, cx])]
-            if len(owners) != 1:
+            if len(owners) == 1:
+                owner = owners[0]
+            elif len(owners) > 1:
+                # When a foreground bystander's torso overlaps the target's face (or vice versa),
+                # resolve cleanly only if the face falls uniquely inside one person's upper head zone.
+                head_owners = [
+                    idx for idx in owners
+                    if (cy - persons[idx][0].bounds[1]) <= persons[idx][0].bounds[3] * 0.45
+                ]
+                if len(head_owners) != 1:
+                    continue
+                owner = head_owners[0]
+            else:
                 continue
-            owner = owners[0]
             prev = best_face_by_person.get(owner)
             if prev is None or score > prev[0]:
                 best_face_by_person[owner] = (score, row)
@@ -194,9 +254,37 @@ class FaceIdentityVerifier:
         if emb is None:
             return False
         self._enrolled = emb
+        self._gallery = [emb]
+        return True
+
+    def update_gallery(
+        self,
+        embedding: np.ndarray,
+        *,
+        min_similarity: float = 0.44,
+        max_similarity: float = 0.90,
+    ) -> bool:
+        """Add a diverse high-confidence pose to the RAM-only gallery for better angle/lighting robustness."""
+        if not self.enrolled:
+            return False
+        if not self._gallery and self._enrolled is not None:
+            self._gallery = [self._enrolled]
+        if len(self._gallery) >= self._max_gallery_size:
+            return False
+        vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if not isfinite(norm) or norm <= 1e-8 or not np.isfinite(vec).all():
+            return False
+        unit = (vec / norm).astype(np.float32, copy=False)
+        best = self.similarity(unit)
+        if not (min_similarity <= best <= max_similarity):
+            return False
+        self._gallery.append(unit)
         return True
 
     def similarity(self, embedding: np.ndarray) -> float:
+        if self._gallery:
+            return max(cosine_similarity(ref, embedding) for ref in self._gallery)
         if self._enrolled is None:
             return 0.0
         return cosine_similarity(self._enrolled, embedding)

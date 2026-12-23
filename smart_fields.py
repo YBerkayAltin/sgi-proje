@@ -6,7 +6,7 @@ import numpy as np
 
 from regional import contains, region_view
 from sensitive import INPUT_FIELD, clip, geometric_finding, intersection_area
-from sensitive_rules import Category, PLACEHOLDERS
+from sensitive_rules import API_UI_WORDS, Category, PASSWORD_UI_WORDS, PLACEHOLDERS, _normalize_ui_word
 
 
 LABELS = {
@@ -22,9 +22,26 @@ def field_interior(box):
     return left + 4, top + 3, width - 8, height - 6
 
 
+_PLACEHOLDER_PHRASES = ("giriniz", "girin", "yazınız", "yaziniz", "enter ", "type ", "your ", "şifreniz", "sifreniz", "parolanız", "parolaniz")
+
+
+def _is_ui_placeholder(text: str) -> bool:
+    norm = _normalize_ui_word(text.strip("[]()<> .,!?:;"))
+    if not norm:
+        return False
+    if norm in PLACEHOLDERS or norm in PASSWORD_UI_WORDS or norm in API_UI_WORDS:
+        return True
+    if any(phrase in norm for phrase in _PLACEHOLDER_PHRASES):
+        return True
+    words = norm.split()
+    return bool(words) and all(w in PLACEHOLDERS or w in PASSWORD_UI_WORDS or w in API_UI_WORDS for w in words)
+
+
 def _occupied(image, interior, texts):
-    inside = [item.text.strip().casefold() for item in texts if contains(interior, item.bounds)]
-    if any(text in PLACEHOLDERS for text in inside):
+    inside = [item.text.strip() for item in texts if contains(interior, item.bounds)]
+    if inside and all(_is_ui_placeholder(text) for text in inside):
+        return False
+    if any(text.casefold() in PLACEHOLDERS for text in inside):
         return False
     gray = cv2.cvtColor(region_view(image, interior), cv2.COLOR_BGR2GRAY).astype(np.int16)
     ink = (np.abs(gray - np.median(gray)) >= 25).astype(np.uint8)

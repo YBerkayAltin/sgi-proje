@@ -272,12 +272,47 @@ def separated_api_field(label: OcrText, value: OcrText) -> bool:
             and any(char.isalpha() for char in raw) and any(char.isdigit() for char in raw))
 
 
+def _wide_same_line_pair(left: Sequence[OcrText], right: Sequence[OcrText]) -> bool:
+    """Allow bridging moderately wider horizontal gaps on the same line for split numeric/IBAN/card values."""
+    a = left[-1].bounds
+    b = right[0].bounds
+    gap = b[0] - (a[0] + a[2])
+    min_h = min(a[3], b[3])
+    if not (0 < gap <= max(48, 3 * min_h)):
+        return False
+    if max(a[3], b[3]) > 2 * min_h:
+        return False
+    if min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]) < 0.6 * min_h:
+        return False
+    left_text = left[-1].text.strip()
+    right_text = right[0].text.strip()
+    if not left_text or not right_text or left_text[-1] in (":", "="):
+        return False
+    return any(ch.isdigit() for ch in left_text) and any(ch.isdigit() for ch in right_text)
+
+
 def text_windows(blocks: Sequence[OcrText]) -> Iterator[TextWindow]:
     rows = text_rows(blocks)
     for index, row in enumerate(rows):
         for left, right in zip(row, row[1:]):
             if separated_api_field(left[-1], right[0]):
                 yield build_window((left[-1], right[0]))
+            elif _wide_same_line_pair(left, right):
+                yield build_window((*left, *right))
+        if len(row) >= 3:
+            merged_runs: list[OcrText] = list(row[0])
+            bridged = False
+            for prev_run, next_run in zip(row, row[1:]):
+                if _wide_same_line_pair(prev_run, next_run):
+                    merged_runs.extend(next_run)
+                    bridged = True
+                else:
+                    if bridged and len(merged_runs) > len(prev_run):
+                        yield build_window(merged_runs)
+                    merged_runs = list(next_run)
+                    bridged = False
+            if bridged:
+                yield build_window(merged_runs)
         for run in row:
             single = build_window(run)
             yield single

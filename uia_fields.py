@@ -11,11 +11,11 @@ from sensitive_rules import Category
 
 _log = logging.getLogger(__name__)
 
-# UIA ControlTypeIds for interactive text-entry controls.
+# UIA ControlTypeIds for interactive text-entry controls (exclude Document viewports).
 _UIA_EDIT = 50004
 _UIA_DOCUMENT = 50030
 _UIA_COMBOBOX = 50003
-_TEXT_CONTROL_TYPES = frozenset({_UIA_EDIT, _UIA_DOCUMENT, _UIA_COMBOBOX})
+_TEXT_CONTROL_TYPES = frozenset({_UIA_EDIT, _UIA_COMBOBOX})
 
 _UIA_FIELD_PATTERNS: tuple[tuple[Category, re.Pattern[str]], ...] = (
     (Category.PASSWORD, re.compile(r"(?:şifre|sifre|parola|password|passphrase|passwd|pin\s*kodu)", re.I)),
@@ -58,10 +58,10 @@ def classify_uia_element(
     bounds = _clip_screen_rect_to_region(screen_rect, region, padding=padding)
     if bounds is None:
         return None
-    # Ignore degenerate or full-screen container controls (e.g. whole browser document).
+    # Ignore degenerate or large container controls (e.g. browser viewport or large editor pane).
     _, _, w, h = bounds
     _, _, rw, rh = region
-    if w < 12 or h < 8 or (w > rw * 0.9 and h > rh * 0.5):
+    if w < 12 or h < 8 or h > max(180, int(rh * 0.25)) or (w * h) > (rw * rh * 0.25):
         return None
     if is_password:
         return UiaShieldHit(bounds, Category.PASSWORD, "uia-password")

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
 import multiprocessing as mp
-from multiprocessing import spawn
+from multiprocessing import shared_memory, spawn
 from multiprocessing.context import SpawnContext, SpawnProcess
 import os
 from pathlib import Path
@@ -43,6 +43,16 @@ class Scan:
 
 
 @dataclass(frozen=True)
+class _ShmFrame:
+    name: str
+    shape: tuple[int, ...]
+    dtype_str: str
+
+
+_SHM_MIN_BYTES = 512 * 1024  # Use shared_memory IPC for frames >= 512 KiB (720p/1080p).
+
+
+@dataclass(frozen=True)
 class OcrReply:
     frame_id: int
     result: OcrResult
@@ -58,10 +68,12 @@ class OcrReply:
 _engine: OcrEngine | None = None
 _visual: VisualDetector | None = None
 _yolo: YoloDetector | None = None
+_worker_shm: shared_memory.SharedMemory | None = None
+_worker_shm_name: str | None = None
 # Each OCR process accepts one frame at a time. The executor starts its
-# single thread lazily, and every submitted scan is joined before returning.
+# threads lazily, and every submitted scan is joined before returning.
 _screen_detector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgi-screen")
-_qr_detector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgi-qr")
+_qr_detector = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sgi-qr")
 _loading = None
 _spawn_lock = Lock()
 _log = logging.getLogger(__name__)
@@ -145,7 +157,7 @@ def _init_process(config: OcrConfig, executable: Path | None = None, loading=Non
             raise RuntimeError(f"GPU ortamında {package} bulunamadı.")
         # multiprocessing spawn restores the parent's sys.path before the initializer runs.
         sys.path.insert(0, str(packages))
-    _engine = OcrEngine(config)
+    _engine = OcrEngine(config, skip_blank_regions=True)
 
 
 def _scan_visual(frame_id: int, image: Image) -> VisualResult:
@@ -166,19 +178,33 @@ def _scan_yolo(frame_id: int, image: Image, regional: bool = False) -> YoloResul
         if _yolo is None:
             set_cuda_cache(YOLO_MODEL_PATH.parent)
             _yolo = YoloDetector()
-        if regional:
-            return _yolo.scan(frame_id, image, qr_executor=_qr_detector)
-        return _yolo.scan(frame_id, image, include_masks=False)
+        # Screen protection only consumes bounding boxes; skip segmentation mask decoding.
+        return _yolo.scan(frame_id, image, include_masks=False, qr_executor=_qr_detector)
     except Exception as error:
         _log.warning("YOLO görsel taraması başarısız (frame=%s): %s", frame_id, type(error).__name__, exc_info=True)
         return YoloResult(frame_id, image.shape[1::-1], error=type(error).__name__)
 
 
-def _scan(frame_id: int, image: Image, regions: tuple[Rectangle, ...] | None,
+def _open_worker_shm(frame: _ShmFrame) -> Image:
+    global _worker_shm, _worker_shm_name
+    if _worker_shm is None or _worker_shm_name != frame.name:
+        if _worker_shm is not None:
+            try:
+                _worker_shm.close()
+            except Exception:
+                pass
+        _worker_shm = shared_memory.SharedMemory(name=frame.name)
+        _worker_shm_name = frame.name
+    return np.ndarray(frame.shape, dtype=np.dtype(frame.dtype_str), buffer=_worker_shm.buf)
+
+
+def _scan(frame_id: int, image: Image | _ShmFrame, regions: tuple[Rectangle, ...] | None,
           *, prepared: bool = False, visual: bool | None = None,
           yolo: bool | None = None,
           evidence: tuple[Rectangle, ...] = ()) -> tuple[OcrReply, float]:
     assert _engine is not None
+    if isinstance(image, _ShmFrame):
+        image = _open_worker_shm(image)
     visual = False  # Ignore legacy per-scan RF-DETR requests.
     if yolo is None:
         yolo = _engine.config.yolo
@@ -229,6 +255,7 @@ def _scan_crop(frame_id: int, image: Image, regions: tuple[Rectangle, ...],
     return replace(reply, result=result), finished
 
 
+
 def _warm_gpu(visual: bool, yolo: bool = False) -> tuple[OcrReply, float]:
     # Run OCR and optional visual/YOLO models on local synthetic input before accepting screen work.
     assert _engine is not None
@@ -267,6 +294,8 @@ class OcrWorker:
         self.visual_ready = False
         self.waiting_for_yolo = False
         self.yolo_ready = False
+        self._shm: shared_memory.SharedMemory | None = None
+        self._shm_capacity: int = 0
 
     @property
     def busy(self) -> bool:
@@ -308,7 +337,7 @@ class OcrWorker:
         if self.busy or self.preparing:
             return False
         self.frame_id = frame_id
-        self.image = image.copy()
+        self.image = image if (not image.flags.writeable and image.flags.owndata) else image.copy()
         self.regional = regions is not None
         self.started = perf_counter()
         self.last_capture = captured
@@ -327,10 +356,46 @@ class OcrWorker:
                     self._dispatch(_scan_crop, frame_id, np.ascontiguousarray(region_view(self.image, envelope)),
                                    regions, (x, y))
                     return True
+        payload: Image | _ShmFrame = self.image
+        if self.image.nbytes >= _SHM_MIN_BYTES:
+            shm_name = self._write_shm(self.image)
+            if shm_name is not None:
+                payload = _ShmFrame(shm_name, self.image.shape, self.image.dtype.str)
         scan = partial(_scan, prepared=prepared, visual=self.waiting_for_visual,
                        yolo=self.waiting_for_yolo, evidence=evidence)
-        self._dispatch(scan, frame_id, self.image, regions)
+        self._dispatch(scan, frame_id, payload, regions)
         return True
+
+    def _write_shm(self, image: Image) -> str | None:
+        try:
+            contiguous = np.ascontiguousarray(image)
+            nbytes = contiguous.nbytes
+            if nbytes < _SHM_MIN_BYTES:
+                return None
+            if self._shm is None or self._shm_capacity < nbytes:
+                self._close_shm()
+                self._shm = shared_memory.SharedMemory(create=True, size=nbytes)
+                self._shm_capacity = nbytes
+            dest = np.ndarray(contiguous.shape, dtype=contiguous.dtype, buffer=self._shm.buf)
+            np.copyto(dest, contiguous)
+            return self._shm.name
+        except Exception:
+            self._close_shm()
+            return None
+
+    def _close_shm(self) -> None:
+        shm = self._shm
+        self._shm = None
+        self._shm_capacity = 0
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+            try:
+                shm.unlink()
+            except Exception:
+                pass
 
     def poll(self, frame_id: int, captured: float) -> Scan | None:
         if self.future is None:
@@ -403,6 +468,7 @@ class OcrWorker:
                 self.executor = self.context = None
                 self.visual_ready = False
                 self.yolo_ready = False
+        self._close_shm()
 
     def close(self) -> None:
         self._reset_process(abort=self.busy, wait=True)

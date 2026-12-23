@@ -126,7 +126,7 @@ class Rehearsal:
     interruption: str | None = None
 
 
-INTERIM_MAX_LAG_S = 0.25
+INTERIM_MAX_LAG_S = 0.60
 
 
 def _images_differ(first: Image, second: Image) -> bool:
@@ -636,12 +636,13 @@ class CaptureSession:
         verifier = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sgi-approval")
         composer = _InterimComposer(self._wake.set)
 
-        def clear_interim(*, preserve_started: bool = False, retry_latest: bool = False) -> None:
+        def clear_interim(*, preserve_started: bool = False, retry_latest: bool = False, keep_displayed: bool = False) -> None:
             nonlocal interim, interim_seq, interim_base_id, interim_submitted_seq
             started_seq = composer.invalidate()
-            interim = None
-            interim_seq = 0
-            interim_base_id = None
+            if not keep_displayed:
+                interim = None
+                interim_seq = 0
+                interim_base_id = None
             if retry_latest:
                 interim_submitted_seq = max(0, latest_seq - 1)
             elif preserve_started:
@@ -926,6 +927,8 @@ class CaptureSession:
                             if frame is not None or (acquiring and dxcam is not None and getattr(dxcam, "received", False)):
                                 meter.measure(captured)
                             if frame is not None:
+                                if frame.flags.owndata and frame.flags.writeable:
+                                    frame.setflags(write=False)
                                 frame_id += 1
                                 observing = (sample is not None and sample.generation == generation
                                              and sample.changed_at is None and not sample.interruption
@@ -964,7 +967,7 @@ class CaptureSession:
                                                 or _images_differ(manager.approved.image, published_approval.image)):
                                             approved.measure(manager.approved.published_at)
                                     else:
-                                        clear_interim(retry_latest=True)
+                                        clear_interim(retry_latest=True, keep_displayed=bool(regional_scan))
                                         retry_at = captured + (0 if regional_scan else
                                                                .15 if manager.retry_pending else .5)
                                         needs_scan = latest is not None
@@ -985,7 +988,7 @@ class CaptureSession:
                                 elif not matches or not manager.complete(completed):
                                     # Regional rejection has already invalidated that cache. Try
                                     # a full scan next rather than waiting on the retired plan.
-                                    clear_interim(retry_latest=True)
+                                    clear_interim(retry_latest=True, keep_displayed=bool(matches and completed.regional))
                                     retry_at = captured + (0 if matches and completed.regional else
                                                            .15 if matches and manager.retry_pending else .5)
                                     needs_scan = latest is not None
@@ -1032,10 +1035,16 @@ class CaptureSession:
                                 assert latest is not None
                                 image, capture_started, capture_finished, native_ticks = latest
                                 if plan is None and (regional is not None or manager.retry_pending):
-                                    dxgi_shift = (dominant_move_shift(dxcam.last_metadata)
-                                                  if dxcam is not None and hasattr(dxcam, "last_metadata") else None)
-                                    plan = (manager.plan(image, shift_hint=dxgi_shift) if dxgi_shift is not None
-                                            else manager.plan(image))
+                                    meta = getattr(dxcam, "last_metadata", None) if dxcam is not None else None
+                                    dxgi_shift = dominant_move_shift(meta) if meta is not None else None
+                                    dxgi_dirty = (meta.dirty_rects if meta is not None and not meta.move_rects
+                                                  and meta.dirty_rects else None)
+                                    if dxgi_shift is not None:
+                                        plan = manager.plan(image, shift_hint=dxgi_shift)
+                                    elif dxgi_dirty is not None:
+                                        plan = manager.plan(image, dirty_rects=dxgi_dirty)
+                                    else:
+                                        plan = manager.plan(image)
                                 # A retry may reanalyze the last acquisition. Preserve its capture time.
                                 ident = max(frame_id, submitted_id + 1)
                                 needs_scan = bool(plan and plan.reason in ("coverage_retry_wait", "coverage_retry_exhausted"))

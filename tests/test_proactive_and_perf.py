@@ -27,6 +27,8 @@ def test_cuda_session_uses_tensorrt_fp16_when_enabled_and_available(tmp_path):
 
     runtime = SimpleNamespace(
         InferenceSession=start,
+        SessionOptions=SimpleNamespace,
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99),
         get_available_providers=lambda: [TRT_PROVIDER, CUDA_PROVIDER, "CPUExecutionProvider"],
     )
     cache = tmp_path / "trt-cache"
@@ -55,6 +57,8 @@ def test_cuda_session_falls_back_to_cuda_if_tensorrt_init_fails(tmp_path):
 
     runtime = SimpleNamespace(
         InferenceSession=start,
+        SessionOptions=SimpleNamespace,
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99),
         get_available_providers=lambda: [TRT_PROVIDER, CUDA_PROVIDER],
     )
     result = _cuda_session(runtime, Path("model.onnx"), None, trt_cache=tmp_path / "trt-cache")

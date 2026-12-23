@@ -105,6 +105,82 @@ def mask_regions(hit, size, policy):
     return (mask_bounds(hit, size, policy),)
 
 
+def regularize_mask_boxes(boxes: Sequence[Rectangle], size: tuple[int, int]) -> list[Rectangle]:
+    """Align column-grouped text mask boxes cleanly without ever shrinking any mask (fail-closed)."""
+    n = len(boxes)
+    if n < 2:
+        return list(boxes)
+    width, height = size
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[ri] = rj
+
+    order = sorted(range(n), key=lambda idx: (boxes[idx][1], boxes[idx][0]))
+    for pos, i in enumerate(order):
+        xi, yi, wi, hi = boxes[i]
+        for j in order[pos + 1:]:
+            xj, yj, wj, hj = boxes[j]
+            min_h, max_h = min(hi, hj), max(hi, hj)
+            gap = yj - (yi + hi)
+            if gap > max(140, 6 * max_h):
+                break
+            if gap < -min_h // 2:
+                continue
+            if max_h > 1.75 * min_h:
+                continue
+            if abs(xi - xj) > max(18, int(0.9 * min_h)):
+                continue
+            overlap_x = min(xi + wi, xj + wj) - max(xi, xj)
+            if overlap_x < 0.45 * min(wi, wj):
+                continue
+            union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    result = list(boxes)
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        group_boxes = [boxes[i] for i in indices]
+        col_left = min(x for x, _, _, _ in group_boxes)
+        rights = [x + w for x, _, w, _ in group_boxes]
+        widths = [w for _, _, w, _ in group_boxes]
+        heights = [h for _, _, _, h in group_boxes]
+        median_w = float(np.median(widths))
+        median_h = float(np.median(heights))
+        min_r, max_r = min(rights), max(rights)
+        col_right = max_r if (max_r - min_r) <= max(56, int(0.32 * median_w)) else None
+        min_h_g, max_h_g = min(heights), max(heights)
+        target_h = max_h_g if (max_h_g - min_h_g) <= max(12, int(0.50 * median_h)) else None
+
+        for i in indices:
+            x, y, w, h = boxes[i]
+            nx = max(0, min(x, col_left))
+            nr = min(width, max(x + w, col_right) if col_right is not None else (x + w))
+            if target_h is not None and target_h > h:
+                cy = y + h / 2.0
+                ny = max(0, min(y, int(round(cy - target_h / 2.0))))
+                nb = min(height, max(y + h, ny + target_h))
+                # Re-anchor top if bottom clipped at frame edge
+                if nb - ny < target_h:
+                    ny = max(0, min(y, nb - target_h))
+            else:
+                ny, nb = y, y + h
+            result[i] = (nx, ny, nr - nx, nb - ny)
+    return result
+
+
 def mask_frame(image: Image, result: SensitiveResult, size: tuple[int, int],
                policy: MaskPolicy = MaskPolicy(), *, owned: bool = False) -> MaskResult:
     started = perf_counter()
@@ -112,15 +188,21 @@ def mask_frame(image: Image, result: SensitiveResult, size: tuple[int, int],
     if result.ocr_failed:
         raise ValueError("Başarısız OCR sonucu maskelenemez.")
 
-    boxes = []
+    text_boxes: list[Rectangle] = []
+    other_boxes: list[Rectangle] = []
     for hit in result.findings:
         if hit.frame_id != result.frame_id or not isinstance(hit.status, Status):
             raise ValueError("Tespit kare kimliği veya durumu geçersiz.")
         if policy.accepts(hit):
             if any(source.needs_location for source in hit.sources):
                 raise ValueError("Hassas değerin konumu doğrulanmadı.")
-            boxes.extend(mask_regions(hit, size, policy))
+            regions = mask_regions(hit, size, policy)
+            if isinstance(hit.category, Category) and hit.basis != INPUT_FIELD:
+                text_boxes.extend(regions)
+            else:
+                other_boxes.extend(regions)
 
+    boxes = regularize_mask_boxes(text_boxes, size) + other_boxes
     if owned and not (image.flags.owndata and image.flags.writeable):
         raise ValueError("Birleştirme tamponu yazılabilir ve bağımsız olmalı.")
     output = image if owned else image.copy()

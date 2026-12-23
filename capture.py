@@ -193,8 +193,20 @@ class DxcamCapture:
         self.opened_at = perf_counter()
         self.uninitialize = None
 
-        comtypes.CoInitialize()
-        self.uninitialize = comtypes.CoUninitialize
+        _RPC_E_CHANGED_MODE = -2147417850
+        try:
+            hr = ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            if hr in (0, 1):  # S_OK or S_FALSE
+                self.uninitialize = ctypes.windll.ole32.CoUninitialize
+            elif hr != _RPC_E_CHANGED_MODE:
+                comtypes.CoInitialize()
+                self.uninitialize = comtypes.CoUninitialize
+        except Exception:
+            try:
+                comtypes.CoInitialize()
+                self.uninitialize = comtypes.CoUninitialize
+            except Exception:
+                self.uninitialize = None
         try:
             from dxcam import DXCamera
             from dxcam.core.device import Device

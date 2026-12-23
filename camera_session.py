@@ -104,6 +104,7 @@ def real_background_camera_privacy_config(
         bystander_hold_frames=3,
         bystander_hold_dilation=2,
         bystander_entry_dilation=6,
+        bystander_velocity_dilation_max=10,
         priority_hold_frames=3,
         feather=feather if style != "solid" else 0,
         opaque_color=(0, 0, 0),
@@ -191,6 +192,8 @@ class OpenCvCameraSource:
         self.size = size
         self.target_fps = target_fps
         self._cap: cv2.VideoCapture | None = None
+        self._consecutive_failures = 0
+        self._reconnect_attempts = 0
 
     def open(self) -> None:
         if self._cap is not None:
@@ -207,19 +210,39 @@ class OpenCvCameraSource:
             cap.release()
             raise RuntimeError(f"Kamera #{self.device_index} açılamadı.")
         width, height = self.size
+        if os.name == "nt":
+            # MJPG unlocks 30 FPS on USB webcams that otherwise cap YUY2 at 10-15 FPS.
+            cap.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG")))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(width))
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(height))
         cap.set(cv2.CAP_PROP_FPS, float(self.target_fps))
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._cap = cap
+        self._consecutive_failures = 0
 
     def read(self) -> tuple[bool, Image | None]:
         if self._cap is None:
             return False, None
         ok, frame = self._cap.read()
-        if not ok or frame is None:
-            return False, None
-        return True, frame
+        if ok and frame is not None:
+            self._consecutive_failures = 0
+            self._reconnect_attempts = 0
+            return True, frame
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 5 and self._reconnect_attempts < 3:
+            self._reconnect_attempts += 1
+            self.close()
+            try:
+                self.open()
+            except Exception:
+                return False, None
+            if self._cap is not None:
+                ok, frame = self._cap.read()
+                if ok and frame is not None:
+                    self._consecutive_failures = 0
+                    self._reconnect_attempts = 0
+                    return True, frame
+        return False, None
 
     def close(self) -> None:
         cap = self._cap
@@ -419,6 +442,7 @@ class CameraPrivacyWorker:
         self._pending_prompt: TrackerPrompt | None = None
         self._reset_target_requested = False
         self._reset_clean_plate_requested = False
+        self._mirror = False
         self._latest: _CapturedFrame | None = None
         self._reader_error: str | None = None
         self._dropped_frames = 0
@@ -677,6 +701,14 @@ class CameraPrivacyWorker:
             self._reset_clean_plate_requested = True
             self._cond.notify_all()
 
+    def set_mirror(self, enabled: bool) -> None:
+        with self._lock:
+            new_val = bool(enabled)
+            if self._mirror != new_val:
+                self._mirror = new_val
+                self._reset_clean_plate_requested = True
+                self._cond.notify_all()
+
     def reset_target(self) -> CameraSessionView:
         """Synchronously clear enrolled target and force opaque until user selects again."""
         with self._lock:
@@ -788,6 +820,8 @@ class CameraPrivacyWorker:
                         self._reader_error = "Kamera geçersiz kare biçimi döndürdü."
                         self._cond.notify_all()
                     break
+                if self._mirror:
+                    normalized = cv2.flip(normalized, 1)
 
                 seq += 1
                 captured_at = self._clock()

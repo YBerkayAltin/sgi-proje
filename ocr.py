@@ -76,13 +76,13 @@ def load_paddle(device: Literal["cpu", "gpu"] = "cpu") -> Predict:
         if not paddle.is_compiled_with_cuda() or paddle.device.cuda.device_count() < 1:
             raise RuntimeError("CUDA OCR aygıtı bulunamadı.")
         paddle.set_device("gpu:0")
-        gpu_options = {"text_recognition_batch_size": 16}
+        gpu_options = {"text_recognition_batch_size": 32}
     from paddleocr import PaddleOCR
 
     pipeline = PaddleOCR(
         device="gpu:0" if device == "gpu" else "cpu",
         engine="paddle_static",
-        cpu_threads=2,
+        cpu_threads=4 if device == "gpu" else 2,
         enable_mkldnn=False,
         text_detection_model_name=DETECTION_MODEL,
         text_detection_model_dir=str(detection_dir),
@@ -119,7 +119,7 @@ def prepare_image(image: Image, config: OcrConfig) -> Image:
         if config.preprocessing == "otsu":
             _, gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
         image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    return np.ascontiguousarray(image)
+    return image if image.flags.c_contiguous else np.ascontiguousarray(image)
 
 
 def parse_texts(raw: Mapping, box: Rectangle, size: tuple[int, int]) -> Iterable[OcrText]:
@@ -208,12 +208,14 @@ def password_dots(frame: Image, bounds: Rectangle, texts: list[OcrText]) -> Iter
 
 
 class OcrEngine:
-    def __init__(self, config: OcrConfig = OCR_DEFAULTS, loader: Callable[[], Predict] | None = None):
+    def __init__(self, config: OcrConfig = OCR_DEFAULTS, loader: Callable[[], Predict] | None = None, *,
+                 skip_blank_regions: bool = False):
         self.config = config
         self.loader = loader or (load_rapid if config.device == "rapid" else
                                  lambda: load_paddle("gpu" if config.device == "gpu" else "cpu"))
         self.predict: Predict | None = None
         self.has_predicted = False
+        self.skip_blank_regions = skip_blank_regions
 
     def scan(self, frame: Image, regions: Sequence[Rectangle] | None = None, *, prepared: bool = False) -> OcrResult:
         if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8 or frame.size == 0:
@@ -250,9 +252,13 @@ class OcrEngine:
         predict = self.predict
         try:
             for left, top, w, h in boxes:
-                image = prepare_image(frame[top:top + h, left:left + w], self.config)
+                crop = frame[top:top + h, left:left + w]
+                image = prepare_image(crop, self.config)
                 size = (image.shape[1], image.shape[0])
                 sizes.append(size)
+                # A verified regional job still needs one input size per crop.
+                if self.skip_blank_regions and prepared and regions is not None and not np.any(crop != crop[0, 0]):
+                    continue
                 predicting = perf_counter()
                 try:
                     pages = list(predict(image))

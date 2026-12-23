@@ -338,6 +338,9 @@ def test_yolo_screen_face_fallback_uses_original_pixels(monkeypatch):
         (YoloHit(box, "face", 0.9),) if image[0, 0, 0] == 7 else ()
     ))
     source = _frame()
+    # The foreground is a face-like, non-flat patch. Flat monochrome UI
+    # icons are correctly excluded by the production postfilter.
+    source[14:34, 12:34] = (40, 95, 161)
     assert not detector.scan(1, source, qr_fallback=False).hits
     source[0, 0, 0] = 7
     second = detector.scan(2, source, qr_fallback=False)
@@ -561,7 +564,7 @@ def test_ocr_worker_runs_yolo_on_scan_and_disables_crop_shortcut(monkeypatch):
             return OcrResult(regions=regions, input_sizes=(SIZE,))
 
     class FakeYolo:
-        def scan(self, frame_id, raw, *, include_masks=False, qr_fallback=True):
+        def scan(self, frame_id, raw, *, include_masks=False, qr_fallback=True, qr_executor=None):
             assert raw is image and not include_masks
             return YoloResult(frame_id, SIZE, (YoloHit((10, 10, 20, 15), "face", 0.8),), elapsed_ms=2.5)
 

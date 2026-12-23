@@ -25,7 +25,16 @@ def _trt_options(cache_dir: Path) -> dict[str, object]:
 
 
 def _cuda_session(ort, path: Path, options, *, trt_cache: Path | None = None):
-    cuda = (CUDA_PROVIDER, {"cudnn_conv_algo_search": "HEURISTIC"})
+    if options is None:
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.enable_mem_pattern = True
+        options.enable_cpu_mem_arena = True
+    cuda = (CUDA_PROVIDER, {
+        "cudnn_conv_algo_search": "HEURISTIC",
+        "cudnn_conv_use_max_workspace": "1",
+        "arena_extend_strategy": "kSameAsRequested",
+    })
     if trt_cache is not None and TRT_PROVIDER in getattr(ort, "get_available_providers", lambda: ())():
         providers = [(TRT_PROVIDER, _trt_options(trt_cache)), cuda]
         try:
@@ -107,7 +116,7 @@ class RapidPrediction:
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
             "Rec.lang_type": LangRec.LATIN,
-            "Rec.rec_batch_num": 16,
+            "Rec.rec_batch_num": 32,
         })
         # RapidOCR accepts ready ORT sessions. OmegaConf needs object values enabled
         # for these two entries so the reader uses the checked sessions directly.

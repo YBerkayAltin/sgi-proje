@@ -25,6 +25,7 @@ from regional import RegionalConfig
 from safe_frame import FrameState
 from sensitive_rules import Category, Status
 from share_window import ShareWindow
+from idle_preview import IdlePreviewGrabber
 from window_capture import list_windows
 import visual_yolo
 
@@ -141,6 +142,7 @@ class ControlWindow(QWidget):
         self._manual = ()
         self._edit_index = None
         self._preview_registered = False
+        self._idle_preview = IdlePreviewGrabber()
 
         self.source = QComboBox()
         self.source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -149,6 +151,7 @@ class ControlWindow(QWidget):
             self.source.addItem(name, choice)
         self.source.setCurrentIndex(selected)
         self.source.currentIndexChanged.connect(self._source_changed)
+        self.source.activated.connect(self._source_activated)
         self.ocr_mode = QComboBox()
         self.ocr_mode.addItem("Bölgesel (gerektiğinde tam)", True)
         self.ocr_mode.addItem("Tam tarama", False)
@@ -223,13 +226,19 @@ class ControlWindow(QWidget):
         self.preview.setAccessibleName("Onaylı kare önizlemesi")
         self.preview.setToolTip("Ayrıntılar için maskeye tıklayın.")
         empty = QVBoxLayout(self.preview)
+        empty.setContentsMargins(10, 10, 10, 10)
+        self.preview_warning = label("● Maskeleme kapalı", "unmaskedWarning")
+        self.preview_warning.setToolTip("Korumayı başlatmak için Başlat'a basın.")
+        self.preview_warning.setVisible(False)
+        empty.addWidget(self.preview_warning, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         empty.addStretch()
         self.preview_empty = label("Önizleme bekleniyor", "emptyPreview")
         self.preview_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty.addWidget(self.preview_empty)
         empty.addStretch()
         self._mask_detail = ""
-        self.preview_note = label("", "muted")
+        self.preview_note = label("", "status")
+        self.preview_note.setVisible(False)
         self.yolo_categories = {key: QCheckBox(name) for key, name in YOLO_LABELS.items()}
         for check in self.yolo_categories.values():
             check.setChecked(True)
@@ -293,23 +302,7 @@ class ControlWindow(QWidget):
 
         self.pages = QStackedWidget()
         self.tabs = self.pages
-        broadcast = self._tab()
-        self.broadcast_views = QStackedWidget()
-        self.screen_button = button("Ekran", lambda: self.broadcast_views.setCurrentIndex(0), "sourceTab")
-        self.camera_button = button("Kamera", lambda: self.broadcast_views.setCurrentIndex(1), "sourceTab")
-        for item in (self.screen_button, self.camera_button):
-            item.setCheckable(True)
-            item.setAutoExclusive(True)
-        self.screen_button.setChecked(True)
-        switch = row(self.screen_button, self.camera_button)
-        switch.setSpacing(4)
-        switch.addStretch()
-        broadcast.addLayout(switch)
-        broadcast.addWidget(self.broadcast_views, 1)
-        screen_page = QWidget()
-        self.broadcast_views.addWidget(screen_page)
-        overview = QVBoxLayout(screen_page)
-        overview.setContentsMargins(0, 0, 0, 0)
+        overview = self._tab()
         overview.setSpacing(9)
         source_actions = row(source_label)
         source_actions.addWidget(self.source, 1)
@@ -318,7 +311,7 @@ class ControlWindow(QWidget):
         profile_label = QLabel("Profil")
         profile_label.setBuddy(self.profile)
         overview.addLayout(source_actions)
-        session_actions = row(self.start_button, self.pause_button, self.stop_button)
+        session_actions = row(self.start_button, self.pause_button, self.stop_button, self.add_mask)
         session_actions.addStretch()
         session_actions.addWidget(self.share_button)
         overview.addLayout(session_actions)
@@ -331,7 +324,7 @@ class ControlWindow(QWidget):
         heading.addStretch()
         heading.addWidget(profile_label)
         heading.addWidget(self.profile)
-        self.details_button = button("Ayrıntılar →", lambda: self.tabs.setCurrentIndex(2), "quiet")
+        self.details_button = button("Ayrıntılar →", lambda: self.tabs.setCurrentIndex(3), "quiet")
         heading.addWidget(self.details_button)
         preview.addLayout(heading)
         self.telemetry = QFrame()
@@ -360,29 +353,33 @@ class ControlWindow(QWidget):
             self.summary_values[key] = value
         preview.addWidget(self.telemetry)
         status_area = QWidget()
-        status_area.setFixedHeight(62)
         status_layout = QVBoxLayout(status_area)
         status_layout.setContentsMargins(0, 0, 0, 0)
-        status_layout.setSpacing(4)
-        status_layout.addWidget(self.status)
+        status_layout.setSpacing(0)
         self.analysis_notice = label("", "analysisNotice")
+        self.analysis_notice.setVisible(False)
         status_layout.addWidget(self.analysis_notice)
+        status_layout.addWidget(self.preview_note)
+        status_layout.addWidget(self.status)
         preview.addWidget(status_area)
         preview.addWidget(self.preview, 1)
-        preview.addWidget(self.preview_note)
+        self.screen_debug_panel = label("", "debugPanel")
+        self.screen_debug_panel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.screen_debug_panel.setVisible(False)
+        preview.addWidget(self.screen_debug_panel)
         masks = QHBoxLayout()
         masks.setSpacing(6)
         masks.addStretch()
         masks.addWidget(self.mask_list)
-        for action in (self.add_mask, self.edit_mask, self.remove_mask, self.clear_masks):
+        for action in (self.edit_mask, self.remove_mask, self.clear_masks):
             masks.addWidget(action)
         preview.addLayout(masks)
         overview.addWidget(card, 1)
+        camera_page = self._tab()
         self.camera_tab = CameraControlTab(worker=camera_worker)
-        self.broadcast_views.addWidget(self.camera_tab)
+        camera_page.addWidget(self.camera_tab, 1)
         protection = self._tab()
         protection.setSpacing(8)
-        protection.addWidget(label("Koruma", "pageTitle"))
 
         def section_card(parent_layout, title: str, subtitle: str | None = None):
             frame = QFrame()
@@ -457,16 +454,16 @@ class ControlWindow(QWidget):
         protection.addStretch()
         performance = self._tab()
         performance.setSpacing(8)
-        performance.addWidget(label("Performans", "pageTitle"))
         stats_card = section_card(performance, "Canlı sistem ölçümleri")
         stats.setSpacing(8)
         stats_card.addLayout(stats)
         performance.addStretch()
         advanced = self._tab()
         advanced.setSpacing(8)
-        advanced.addWidget(label("Ayarlar", "pageTitle"))
         capture_card = section_card(advanced, "Yakalama ve analiz")
         source_row.setSpacing(8)
+        self.virtual_camera_setup_button = button("Sanal kamera kurulumu", self.camera_tab._show_virtual_camera_setup)
+        source_row.addRow("Sanal kamera", self.virtual_camera_setup_button)
         capture_card.addLayout(source_row)
 
         appearance_card = section_card(advanced, "Görünüm ve kısayollar")
@@ -481,6 +478,50 @@ class ControlWindow(QWidget):
         appearance.addRow("Acil karartma kısayolu", self.shortcut_keys)
         appearance.addRow("", self.shortcut_scope)
         appearance_card.addLayout(appearance)
+
+        debug_card = section_card(advanced, "Geliştirici")
+        self.debug_mode = QCheckBox("Debug modu")
+        self.debug_mode.setChecked(False)
+        self.debug_mode.toggled.connect(self._debug_mode_changed)
+        debug_card.addWidget(self.debug_mode)
+        self.debug_options_panel = QWidget()
+        debug_opts_layout = QVBoxLayout(self.debug_options_panel)
+        debug_opts_layout.setContentsMargins(16, 4, 0, 2)
+        debug_opts_layout.setSpacing(4)
+        self.debug_options: dict[str, QCheckBox] = {}
+        debug_groups = (
+            ("Ekran paylaşımı", (
+                ("screen_boxes", "Maske kutuları ve kategori/kaynak etiketleri"),
+                ("screen_timings", "Ayrıntılı süre dökümü (plan, OCR, YOLO, tespit, maske ms)"),
+                ("screen_regional", "Bölgesel tarama, piksel yeniden kullanım ve koruma sayaçları"),
+                ("screen_ids", "Kare ID, bekleyen kare, yakalama yöntemi ve hata durumu"),
+                ("screen_hud", "Önizleme üstü canlı HUD özeti"),
+            )),
+            ("Kamera", (
+                ("camera_candidates", "Kişi aday kutuları, ID, skor ve alan (px)"),
+                ("camera_timings", "YOLO, Tracker, Maske süreleri ve backend bilgisi"),
+                ("camera_identity", "Yüz kaydı, benzerlik oranı (%), takip skoru ve yabancı sayısı"),
+                ("camera_cleanplate", "Maskeleme oranı (%), temiz arka plan kapsamı ve etiketler"),
+                ("camera_frames", "Kare nesli, işlenen/düşen/bayat kareler ve durum sebebi"),
+            )),
+        )
+        for group_title, items in debug_groups:
+            debug_opts_layout.addWidget(label(group_title, "eyebrow"))
+            for key, caption in items:
+                cb = QCheckBox(caption)
+                cb.setChecked(True)
+                cb.toggled.connect(self._debug_mode_changed)
+                self.debug_options[key] = cb
+                debug_opts_layout.addWidget(cb)
+        debug_bulk = QHBoxLayout()
+        debug_bulk.setSpacing(6)
+        debug_bulk.addWidget(button("Tümünü seç", lambda: self._set_all_debug_options(True), "quiet"))
+        debug_bulk.addWidget(button("Tümünü kaldır", lambda: self._set_all_debug_options(False), "quiet"))
+        debug_bulk.addStretch()
+        debug_opts_layout.addLayout(debug_bulk)
+        self.debug_options_panel.setVisible(False)
+        debug_card.addWidget(self.debug_options_panel)
+
         advanced.addWidget(button("Varsayılan ayarlara dön", self._restore_defaults),
                            alignment=Qt.AlignmentFlag.AlignLeft)
         advanced.addStretch()
@@ -506,11 +547,13 @@ class ControlWindow(QWidget):
             for page, item in enumerate(pages):
                 item.setChecked(page == index)
 
-        for index, name in enumerate(("Yayın", "Koruma", "Performans", "Ayarlar")):
+        for index, name in enumerate(("Ekran", "Kamera", "Koruma", "Performans", "Ayarlar")):
             item = button(name, lambda checked=False, page=index: select_page(page), "navigation")
             item.setCheckable(True)
             navigation.addWidget(item)
             pages.append(item)
+        self.screen_button = pages[0]
+        self.camera_button = pages[1]
         sync_navigation(0)
         self.pages.currentChanged.connect(sync_navigation)
         navigation.addStretch()
@@ -532,7 +575,6 @@ class ControlWindow(QWidget):
         self.preview.selected.connect(self._mask_selected)
         self.preview.inspected.connect(self._inspect_masks)
         self.tabs.currentChanged.connect(self.refresh)
-        self.broadcast_views.currentChanged.connect(self.refresh)
         app = QApplication.instance()
         for screen in app.screens():
             self._watch_screen(screen)
@@ -544,7 +586,7 @@ class ControlWindow(QWidget):
         self._timer.start()
         self._presentation_timer = QTimer(self)
         self._presentation_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._presentation_timer.setInterval(25)
+        self._presentation_timer.setInterval(16)
         self._presentation_timer.timeout.connect(self._present_share)
         self._presentation_timer.start()
         self.refresh()
@@ -726,6 +768,9 @@ class ControlWindow(QWidget):
             if isinstance(size, QSize) and size.isValid():
                 self._fit_window(size)
             self.preview_enabled.setChecked(prefs.value("ui/preview", True, bool))
+            self.debug_mode.setChecked(prefs.value("debug/enabled", False, bool))
+            for key, cb in self.debug_options.items():
+                cb.setChecked(prefs.value(f"debug/{key}", True, bool))
             keys = prefs.value("ui/panicShortcut", PANIC_KEYS, str)
             if keys in PANIC_KEY_CHOICES:
                 self.shortcut_keys.setCurrentText(keys)
@@ -758,6 +803,8 @@ class ControlWindow(QWidget):
         values = {
             "ui/theme": self.theme.currentData(), "ui/size": self.size(), "ui/preview": self.preview_enabled.isChecked(),
             "ui/panicShortcut": self.shortcut_keys.currentText(), "protection/profile": self._active_profile,
+            "debug/enabled": self.debug_mode.isChecked(),
+            **{f"debug/{key}": cb.isChecked() for key, cb in self.debug_options.items()},
         }
         for key, value in values.items():
             self.settings.setValue(key, value)
@@ -781,10 +828,33 @@ class ControlWindow(QWidget):
         self._apply_profile(self.initial_profile, self._profiles[self.initial_profile])
         self.theme.setCurrentIndex(0)
         self.preview_enabled.setChecked(True)
+        self.debug_mode.setChecked(False)
+        for cb in self.debug_options.values():
+            cb.setChecked(True)
         self.shortcut_keys.setCurrentText(PANIC_KEYS)
         self._fit_window()
+        self._debug_mode_changed()
         self.refresh()
         self._save_settings()
+
+    def _set_all_debug_options(self, checked: bool) -> None:
+        for cb in self.debug_options.values():
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+        self._debug_mode_changed()
+
+    def _debug_mode_changed(self, *_args) -> None:
+        enabled = self.debug_mode.isChecked()
+        self.debug_options_panel.setVisible(enabled)
+        opts = {key: cb.isChecked() for key, cb in self.debug_options.items()} if enabled else {}
+        if not enabled:
+            self.screen_debug_panel.setVisible(False)
+            self.screen_debug_panel.setText("")
+            self.preview.set_debug_overlay(False)
+        self.camera_tab.set_debug_options(enabled, opts)
+        if not self.closing:
+            self.refresh()
 
     def _profile_changed(self, index):
         profile = self.profile.itemData(index)
@@ -868,6 +938,7 @@ class ControlWindow(QWidget):
     def start_capture(self) -> None:
         if self.closing or self._picker is not None or self.source.currentData() is None:
             return
+        self._idle_preview.set_target(None)
         if self.hold:
             self._discard_edit()
             self.hold = None
@@ -891,6 +962,7 @@ class ControlWindow(QWidget):
     def panic(self):
         if self.closing:
             return
+        self._idle_preview.set_target(None)
         self.session.suspend(blackout=True)
         self.hold = "panic"
         self._discard_edit()
@@ -905,6 +977,14 @@ class ControlWindow(QWidget):
         self._editor_output = None
         self._edit_index = None
         self.preview.arm(False)
+
+    def _source_activated(self, *_):
+        if self.closing:
+            return
+        if not self.running and self.hold is None:
+            self._idle_preview.set_target(self.source.currentData())
+            self._idle_preview.request_refresh()
+            self.refresh()
 
     def _source_changed(self, *_):
         if self.closing:
@@ -922,6 +1002,10 @@ class ControlWindow(QWidget):
                 self.session.configure(None, keep_hold=True)
             else:
                 self.session.configure(choice)
+        if not self.running and self.hold is None:
+            self._idle_preview.set_target(self.source.currentData())
+        else:
+            self._idle_preview.set_target(None)
         self.refresh()
 
     def _pick_window(self):
@@ -1053,8 +1137,47 @@ class ControlWindow(QWidget):
             self._preview_registered = False
 
     def _render_preview(self, view):
-        selected = (self.tabs.currentIndex() == 0 and self.broadcast_views.currentIndex() == 0
+        selected = (self.tabs.currentIndex() == 0
                     and self.preview_enabled.isChecked())
+        self.preview.setVisible(selected)
+        if not self.running and self.hold is None:
+            choice = self.source.currentData()
+            want_idle = selected and self.isVisible() and not self.isMinimized() and choice is not None
+            self._idle_preview.set_target(choice if want_idle else None)
+            idle = self._idle_preview.snapshot()
+            try:
+                overlap = (want_idle and choice.window is None and idle.region is not None
+                           and share_overlaps(int(self.winId()), idle.region))
+            except (AttributeError, OSError):
+                overlap = True
+            show_idle = want_idle and idle.choice == choice and idle.frame is not None and not overlap
+            if show_idle:
+                self.preview.present_unmasked(idle.frame, idle.captured_at)
+            else:
+                self._blank_preview()
+            self.preview_warning.setVisible(show_idle)
+            if not self.preview_enabled.isChecked():
+                note = "Önizlemeyi Ayarlar’dan açabilirsiniz."
+            elif overlap:
+                note = "Canlı önizleme için kontrol penceresini yakalama alanı dışına taşıyın."
+            elif show_idle:
+                note = "Maskeleme kapalı · Paylaşım penceresi Başlat’a basılana kadar siyah kalır."
+            else:
+                note = ""
+            self.preview_note.setText(note)
+            self.preview_empty.setVisible(not show_idle)
+            empty_text = ("Önizleme yakalama alanında" if overlap else
+                          STATUS.get(idle.status, "Önizleme bekleniyor")
+                          if idle.status in ("window_lost", "window_hidden") else "Önizleme bekleniyor")
+            self.preview_empty.setText(empty_text)
+            self.add_mask.setEnabled(False)
+            self.edit_mask.setEnabled(False)
+            for control in (self.mask_list, self.remove_mask, self.clear_masks):
+                control.setEnabled(False)
+            return
+
+        self._idle_preview.set_target(None)
+        self.preview_warning.setVisible(False)
         output = (self._editor_output or view.output) if self.hold == "paused" else view.output
         recovering = bool(output and output.failure == "Hassas alan kapsamı")
         has_frame = output is not None and output.frame_id is not None and view.source is not None and self.hold != "panic"
@@ -1064,7 +1187,6 @@ class ControlWindow(QWidget):
         except (AttributeError, OSError):
             overlap = True
         allowed = selected and self.isVisible() and not self.isMinimized() and has_frame and not overlap
-        self.preview.setVisible(selected)
         if allowed:
             if not view.source.window and not self._preview_registered:
                 self.session.set_preview_window(int(self.winId()))
@@ -1077,7 +1199,7 @@ class ControlWindow(QWidget):
         elif not self.preview_enabled.isChecked():
             note = "Önizlemeyi Ayarlar’dan açabilirsiniz."
         elif self.hold == "panic":
-            note = "Devam et düğmesine kadar paylaşım siyah kalır."
+            note = "Acil karartma aktif · Devam et düğmesine kadar paylaşım siyah kalır."
         elif overlap:
             note = "Canlı önizleme için kontrol penceresini yakalama alanı dışına taşıyın."
         else:
@@ -1085,7 +1207,6 @@ class ControlWindow(QWidget):
         if self._mask_detail and self._edit_index is None and allowed:
             note = self._mask_detail
         self.preview_note.setText(note)
-        self.preview_note.setVisible(bool(note))
         self.preview_empty.setVisible(not allowed)
         self.preview_empty.setText("Önizleme yakalama alanında" if overlap else
                                    "Paylaşım karartıldı" if self.hold == "panic" else "Önizleme bekleniyor")
@@ -1304,9 +1425,12 @@ class ControlWindow(QWidget):
             effect = ("Son onaylı görüntü gösteriliyor." if output.frame_id is not None
                       else "İlk onaya kadar paylaşım siyah.")
             notice = f"{reason}. {effect}"
-        self.status.setVisible(not notice)
-        self.analysis_notice.setVisible(bool(notice))
+        has_notice = bool(notice)
+        has_note = bool(self.preview_note.text())
         self.analysis_notice.setText(notice)
+        self.analysis_notice.setVisible(has_notice)
+        self.preview_note.setVisible(not has_notice and has_note)
+        self.status.setVisible(not has_notice and not has_note)
         painted = self.share.painted_at if self.share.isVisible() else None
         self.display_latency.setText(f"{(painted - output.captured_at) * 1000:.0f} ms · "
                                      f"{(painted - output.published_at) * 1000:.0f} ms"
@@ -1324,6 +1448,65 @@ class ControlWindow(QWidget):
                                      and self.session.is_alive())
         self.pause_button.setEnabled(self.running and self.hold is None)
         self.stop_button.setEnabled(self.running or self.hold is not None)
+        self._update_screen_debug(view, output, metrics)
+
+    def _update_screen_debug(self, view, output, metrics) -> None:
+        if not self.debug_mode.isChecked():
+            if self.screen_debug_panel.isVisible():
+                self.screen_debug_panel.setVisible(False)
+                self.screen_debug_panel.setText("")
+            self.preview.set_debug_overlay(False)
+            return
+        opts = {key: cb.isChecked() for key, cb in self.debug_options.items()}
+        lines: list[str] = []
+        hud: list[str] = []
+        if opts.get("screen_timings"):
+            if metrics is not None:
+                lines.append(
+                    f"Süreler: plan {metrics.plan_ms:.1f} ms · OCR {metrics.ocr_ms:.1f} ms · "
+                    f"ek OCR {metrics.context_ocr_ms:.1f} ms · YOLO {metrics.yolo_ms:.1f} ms · "
+                    f"tespit {metrics.detection_ms:.1f} ms · maske {metrics.mask_ms:.1f} ms · "
+                    f"hareket {metrics.motion_ms:.1f} ms · toplam {metrics.total_ms:.1f} ms"
+                )
+            else:
+                lines.append("Süreler: —")
+        if opts.get("screen_regional"):
+            if metrics is not None:
+                total_px = metrics.ocr_pixels + metrics.reused_pixels
+                reuse_pct = (metrics.reused_pixels * 100.0 / total_px) if total_px > 0 else 0.0
+                lines.append(
+                    f"Tarama: mod={metrics.mode} · sebep={metrics.reason} · "
+                    f"OCR={metrics.ocr_pixels:,} px · yeniden={metrics.reused_pixels:,} px ({reuse_pct:.0f}%) · "
+                    f"YOLO önbellek={'Evet' if metrics.yolo_reused else 'Hayır'} · "
+                    f"maske={metrics.mask_count} · bulgu={metrics.finding_count} · geçici koruma={metrics.guarded_count}"
+                )
+            else:
+                lines.append("Tarama: —")
+        if opts.get("screen_ids"):
+            fid = output.frame_id if output and output.frame_id is not None else "—"
+            pid = output.pending_id if output and output.pending_id is not None else "—"
+            st = output.state.name if output else "—"
+            fail = output.failure or "yok"
+            lines.append(
+                f"Kare: id={fid} · bekleyen={pid} · durum={st} · yakalama={view.capture_backend} · "
+                f"OCR={view.ocr_device} · hata={fail}"
+            )
+        if opts.get("screen_hud"):
+            fps = f"{view.approved_fps:.1f}" if view.approved_fps is not None else "—"
+            ocr_s = f"{metrics.ocr_ms:.0f}ms" if metrics else "—"
+            yolo_s = f"{metrics.yolo_ms:.0f}ms" if metrics else "—"
+            mc = metrics.mask_count if metrics else 0
+            gc = metrics.guarded_count if metrics else 0
+            hud.append(f"FPS {fps} | OCR {ocr_s} | YOLO {yolo_s}")
+            hud.append(f"Maske {mc} | Koruma {gc} | Mod {metrics.mode if metrics else '—'}")
+        self.screen_debug_panel.setText("\n".join(lines))
+        self.screen_debug_panel.setVisible(bool(lines))
+        self.preview.set_debug_overlay(
+            True,
+            show_boxes=bool(opts.get("screen_boxes")),
+            show_hud=bool(opts.get("screen_hud")),
+            hud_lines=tuple(hud),
+        )
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self.closing:
@@ -1334,6 +1517,7 @@ class ControlWindow(QWidget):
             if self._picker is not None:
                 self._picker.close()
             self._discard_edit()
+            self._idle_preview.close()
             self._blank_preview()
             self.share.present(None)
             self.share.close()

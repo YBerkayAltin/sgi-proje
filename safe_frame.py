@@ -37,13 +37,14 @@ from masking import MaskPolicy, mask_frame, mask_regions, require_box, require_i
 from ocr import Image, OcrText
 from ocr_worker import Scan
 from regional import (Plan, RegionalConfig, choose_regions, contains, covered, crosses_margin, motion_candidate,
-                      motion_input, pixel_changes, region_view, scroll_preview, translate, verified_motion_hint)
+                      motion_input, pixel_changes, pixel_changes_in_regions, region_view, scroll_preview, translate,
+                      verified_motion_hint)
 from sensitive import (INPUT_FIELD, VISUAL_MODEL, YOLO_MODEL, SensitiveFinding, SensitiveResult, SourceSpan,
                        analyze_sensitive, clip, cover, geometric_finding, intersection_area)
 from sensitive_rules import Category, Status, valid_iban
 from smart_fields import LABELS, field_interior, find_fields
 from visual_pii import CLASSES, VisualResult, score_threshold
-from visual_yolo import YOLO_CLASSES, YoloResult, yolo_score_threshold
+from visual_yolo import YOLO_CLASSES, YoloResult, track_scrolled_qr, yolo_score_threshold
 
 _log = logging.getLogger(__name__)
 
@@ -267,7 +268,8 @@ class SafeFrameManager:
                 and now - self._approved.published_at >= 0.25)
 
     def plan(self, image: Image, now: float | None = None, *,
-             shift_hint: tuple[int, int] | None = None) -> Plan:
+             shift_hint: tuple[int, int] | None = None,
+             dirty_rects: tuple[Rectangle, ...] | None = None) -> Plan:
         plan_started = perf_counter()
         now = plan_started if now is None else now
         retry = next((item for item in self._coverage_retries if np.array_equal(image, item.image)), None)
@@ -297,7 +299,8 @@ class SafeFrameManager:
         else:
             try:
                 require_image(image, self._size)
-                changes = pixel_changes(self._approved.raw, image)
+                changes = (pixel_changes_in_regions(self._approved.raw, image, dirty_rects)
+                           if dirty_rects and shift_hint is None else pixel_changes(self._approved.raw, image))
                 changed = (bool(cv2.countNonZero(changes))
                            if self._approved.coverage_anchors or self.regional.motion else False)
                 if self._approved.coverage_anchors and changed:
@@ -461,8 +464,7 @@ class SafeFrameManager:
         self._pending = Pending(frame_id, self.source, captured_at, plan, captured_done_at)
         self._last_id = frame_id
         self.state = FrameState.WAITING
-        if self._failure != "Hassas alan kapsamı":
-            self._failure = None
+        self._failure = None
         return True
 
     def begin(self, frame_id: int) -> bool:
@@ -520,7 +522,14 @@ class SafeFrameManager:
                 raise ValueError("Önceki hassas alanın taşınması doğrulanamadı.")
             changes, cached = motion_input(previous.raw, scan.image, cache.texts, plan.shift)
             shifted_protected = {translate(text.bounds, plan.shift) for text in cache.texts if text in protected_blocks}
-            protected_blocks = frozenset(text for text in cached if text.bounds in shifted_protected)
+            stationary_protected = {
+                text.bounds for text in cache.texts
+                if text in protected_blocks
+                and np.array_equal(region_view(previous.raw, text.bounds), region_view(scan.image, text.bounds))
+            }
+            protected_blocks = frozenset(
+                text for text in cached if text.bounds in shifted_protected or text.bounds in stationary_protected
+            )
         if changes is None or not covered(changes, regions):
             raise ValueError("Taranmamış alan değişti.")
 
@@ -551,7 +560,11 @@ class SafeFrameManager:
             consistent = overlaps and (text not in protected_blocks
                                        or any(item.text.split() == words for item in overlaps))
             source = translate(box, (-plan.shift[0], -plan.shift[1])) if plan.shift is not None else box
-            if not consistent and np.array_equal(region_view(previous.raw, source), region_view(scan.image, box)):
+            unchanged_in_place = (plan.shift is not None
+                                  and np.array_equal(region_view(previous.raw, box), region_view(scan.image, box)))
+            unchanged_shifted = (clip(source, self._size) == source
+                                 and np.array_equal(region_view(previous.raw, source), region_view(scan.image, box)))
+            if not consistent and (unchanged_shifted or unchanged_in_place):
                 raise ValueError("Değişmeyen OCR bloğu doğrulanamadı.")
 
         if plan.shift is not None:
@@ -565,28 +578,9 @@ class SafeFrameManager:
     def _dynamic_detection(hit: SensitiveFinding) -> bool:
         return hit.basis == YOLO_MODEL and hit.category in ("yolo:face", "yolo:qr_code")
 
-    def _screen_transition(self, scan, protected, plan):
-        """Paint the previous face or QR position once, without making it a future coverage requirement."""
-        previous = self._approved
-        if not self.yolo or previous is None or scan.yolo is None:
-            return ()
-        current = [box for hit in protected if self._dynamic_detection(hit)
-                   for box in mask_regions(hit, self._size, self.policy)]
-        moved = set()
-        if plan is not None and plan.shift is not None and previous.raw is not None:
-            # complete() already verified the alignment for every prior source.
-            for prior in previous.protected:
-                if (self._dynamic_detection(prior)
-                        and all(any(contains(mask, translate(span.bounds, plan.shift)) for mask in current)
-                                for span in prior.sources)
-                        and not np.array_equal(region_view(previous.raw, prior.source_bounds),
-                                               region_view(scan.image, prior.source_bounds))):
-                    moved.add(id(prior))
-        return tuple(replace(hit, frame_id=scan.frame_id) for hit in previous.protected
-                     if self._dynamic_detection(hit)
-                     and id(hit) not in moved
-                     and self._protection_enabled(hit)
-                     and not any(contains(box, hit.source_bounds) for box in current))
+    def _screen_transition(self, scan, protected, plan, relocated_qrs: frozenset[int] = frozenset()):
+        """Dynamic detections are already scanned on the full current frame; do not linger old masks."""
+        return ()
 
     def _retained_protections(self, scan: Scan, protected: tuple[SensitiveFinding, ...],
                               plan: Plan | None = None, *, guarded: list | None = None,
@@ -613,10 +607,14 @@ class SafeFrameManager:
             if not exposed:
                 continue
             reference = anchors.get(id(prior), previous.raw)
-            # A guard already approved on these pixels can stay opaque without
-            # holding a fresh scan of the rest. Keep its original reference.
-            unchanged_reference = (previous.raw if id(prior) in anchors and not self._dynamic_detection(prior)
-                                   else reference)
+            # On regional scans, a guard already approved on unchanged pixels can stay opaque.
+            # On full scans, always compare carried guards against their original sensitive
+            # reference so a cleared ghost guard never locks onto a static post-scroll scene.
+            unchanged_reference = (
+                previous.raw
+                if (scan.regional and id(prior) in anchors and not self._dynamic_detection(prior))
+                else reference
+            )
             unchanged = all(np.array_equal(region_view(unchanged_reference, box), region_view(scan.image, box))
                             for box in boxes)
             if (plan is not None and plan.shift is not None and self._dynamic_detection(prior)
@@ -722,21 +720,82 @@ class SafeFrameManager:
                     continue
                 old_ink = _old_ink(old)
                 same_pixels = display & np.all(old == current, axis=2)
-                if old_ink is not None and not np.any(same_pixels & old_ink):
+                old_ink_count = int(np.count_nonzero(old_ink & display)) if old_ink is not None else 0
+                same_old_ink = int(np.count_nonzero(same_pixels & old_ink)) if old_ink is not None else 0
+                if old_ink is not None and same_old_ink == 0:
                     rows, cols = np.nonzero(display)
                     top, bottom, left, right = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
                     visible_box = (x + left, y + top, right - left, bottom - top)
                     if _flat_panel_boundary(scan.image, visible_box):
                         continue
                     if not scan.regional and scan.result.texts and not np.any(same_pixels):
-                        # A full scan can confirm a replacement of the entire old field. A recolour
-                        # of its visible ink is still ambiguous, even when every BGR byte differs.
                         visible = np.s_[top:bottom, left:right]
                         new_ink = _old_ink(current[visible])
                         if new_ink is not None and not np.any(display[visible] & new_ink & old_ink[visible]):
                             continue
+                # On a full scan, accept genuine scene/content replacement (including ClearType/Mica
+                # boxes where _old_ink is None, white-on-white or dark-on-dark tab switches where
+                # unrelated glyphs collide on a few pixels) only when normalized cross-correlation
+                # proves the old glyphs are neither still present, recoloured, nor shifted in place.
+                if not scan.regional:
+                    is_high_risk = prior.category in (
+                        Category.IBAN, Category.CARD, "yolo:credit_card", "yolo:id_card")
+                    corr_limit = 0.35 if is_high_risk else 0.45
+                    rows, cols = np.nonzero(display)
+                    top, bottom, left, right = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
+                    visible_box = (x + left, y + top, right - left, bottom - top)
+                    visible = np.s_[top:bottom, left:right]
+                    vis_pixels = int(np.count_nonzero(display))
+                    changed_mask = display & np.any(old != current, axis=2)
+                    changed_px = int(np.count_nonzero(changed_mask))
+                    old_vis_gray = cv2.cvtColor(old[visible], cv2.COLOR_BGR2GRAY)
+                    old_hgrad = (
+                        float(np.mean(np.abs(old_vis_gray[:, 1:].astype(np.int16) - old_vis_gray[:, :-1].astype(np.int16))))
+                        if old_vis_gray.shape[1] >= 2 else 0.0
+                    )
+                    new_changed_std = (
+                        float(cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)[changed_mask].std())
+                        if changed_px >= 16 else 99.0
+                    )
+                    # Allow NCC verification whenever real screen content (non-noise) was replaced,
+                    # so old masks disappear on the exact same frame as the content without lingering.
+                    old_ink_ok = (
+                        (old_ink is None and (prior.category != Category.IBAN or new_changed_std < 18.0 or old_hgrad < 30.0))
+                        or (old_ink is not None and (old_ink_count == 0
+                                                     or same_old_ink * 20 <= old_ink_count * 9))
+                    )
+                    enough_change = (
+                        (old_ink_count > 0 and changed_px * 10 >= old_ink_count * 7)
+                        or (vis_pixels > 0 and changed_px * 100 >= vis_pixels * (4 if is_high_risk else 6))
+                    )
+                    if old_ink_ok and enough_change:
+                        # When a stationary overlay (e.g., floating corner icon) overlaps part of
+                        # the box, evaluate NCC on the changed sub-box so the static icon cannot
+                        # pin a ghost mask forever.
+                        c_rows, c_cols = np.nonzero(changed_mask)
+                        if old_ink is None and c_rows.size:
+                            ct, cb = int(c_rows.min()), int(c_rows.max()) + 1
+                            cl, cr = int(c_cols.min()), int(c_cols.max()) + 1
+                            eval_box = (x + cl, y + ct, cr - cl, cb - ct)
+                            eval_slice = np.s_[ct:cb, cl:cr]
+                        else:
+                            eval_box = visible_box
+                            eval_slice = visible
+                        old_gray = cv2.cvtColor(old[eval_slice], cv2.COLOR_BGR2GRAY)
+                        if min(old_gray.shape) >= 4 and float(old_gray.std()) >= 2.0:
+                            search_box = clip(eval_box, self._size, 3)
+                            search_gray = cv2.cvtColor(region_view(scan.image, search_box), cv2.COLOR_BGR2GRAY)
+                            if (search_gray.shape[0] >= old_gray.shape[0]
+                                    and search_gray.shape[1] >= old_gray.shape[1]
+                                    and float(search_gray.std()) >= 2.0):
+                                scores = cv2.matchTemplate(search_gray, old_gray, cv2.TM_CCOEFF_NORMED)
+                                max_corr = float(np.max(np.abs(scores)))
+                            else:
+                                max_corr = 0.0
+                            if max_corr < corr_limit:
+                                continue
                 condition = ("no_background_model" if old_ink is None else
-                             "visible_old_foreground" if np.any(same_pixels & old_ink) else
+                             "visible_old_foreground" if same_old_ink > 0 else
                              "unverified_replacement")
                 if guarded is None:
                     raise UnverifiedCoverage(box, condition)
@@ -846,7 +905,7 @@ class SafeFrameManager:
         # old value is independently found and masked at its current location.
         # Keep the old boxes too until their former pixels are proven clear.
         if redetected:
-            if self._cache is not None and any(hit.category == Category.IBAN for hit, _ in guarded):
+            if self._cache is not None and any(hit.category in (Category.IBAN, Category.CARD) for hit, _ in guarded):
                 try:
                     shift = motion_candidate(previous.raw, scan.image, self._cache.texts)
                     if shift is None:
@@ -889,9 +948,9 @@ class SafeFrameManager:
                                 exposed[b-y:d-y, a-x:c-x] = 0
                         return not cv2.countNonZero(exposed)
 
-                    # A re-detected IBAN stays masked at its current location. The former
+                    # A re-detected value stays masked at its current location. The former
                     # location may be shown only when its incoming pixels were already visible.
-                    guarded = [(hit, reference) for hit, reference in guarded if hit.category != Category.IBAN
+                    guarded = [(hit, reference) for hit, reference in guarded if hit.category not in (Category.IBAN, Category.CARD)
                                or not all(was_visible_and_unchanged(span.bounds) for span in hit.sources)]
             return (*retained, *(hit for hit, _ in guarded)), (*carried_anchors, *guarded)
         if self._iban_table_stays_in_place(protected, guarded, scan.result.texts):
@@ -922,7 +981,40 @@ class SafeFrameManager:
             proven_scroll = self._recover_iban_scroll(scan, protected)
             if proven_scroll is not None:
                 return proven_scroll, ()
+        if guarded and self._allow_unverified_guards:
+            # Never freeze a completed full scan: keep uncertain prior boxes
+            # opaquely masked on the new frame so live streaming stays fluid.
+            return (*retained, *(hit for hit, _ in guarded)), (*carried_anchors, *guarded)
         return None, ()
+
+    def _fallback_carry_previous_masks(self, scan: Scan, protected: tuple[SensitiveFinding, ...]):
+        """Last-resort fail-closed carry-forward on a full scan so the live stream never freezes."""
+        previous = self._approved
+        if previous is None or not previous.protected:
+            return (), ()
+        current_masks = tuple(box for hit in protected for box in mask_regions(hit, self._size, self.policy))
+        anchors = {id(hit): ref for hit, ref in previous.coverage_anchors}
+        carried: list[SensitiveFinding] = []
+        carried_anchors: list[tuple[SensitiveFinding, Image]] = []
+        for prior in previous.protected:
+            if not self._protection_enabled(prior):
+                continue
+            try:
+                boxes = tuple(require_box(span.bounds, self._size) for span in prior.sources)
+            except ValueError:
+                clipped = clip(prior.source_bounds, self._size)
+                if min(clipped[2:]) <= 0:
+                    continue
+                prior = geometric_finding(scan.frame_id, clipped, prior.category, prior.basis, prior.ocr_confidence)
+                boxes = (clipped,)
+            if all(any(contains(mask, box) for mask in current_masks) for box in boxes):
+                continue
+            ref = anchors.get(id(prior), previous.raw)
+            hit = replace(prior, frame_id=scan.frame_id, label_sources=())
+            carried.append(hit)
+            if ref is not None:
+                carried_anchors.append((hit, ref))
+        return tuple(carried), tuple(carried_anchors)
 
     def _iban_table_stays_in_place(self, protected, guarded, texts) -> bool:
         previous = self._approved
@@ -1184,12 +1276,12 @@ class SafeFrameManager:
                 if prior.basis in (VISUAL_MODEL, YOLO_MODEL, INPUT_FIELD):
                     retained.append(geometric_finding(scan.frame_id, bounds, prior.category, prior.basis,
                                                       prior.ocr_confidence, moved_label(prior, shift)))
-                elif prior.category == Category.IBAN and valid_iban(prior.value) and len(boxes) == 1 and any(
+                elif prior.value and len(boxes) == 1 and any(
                         hit.category == prior.category and hit.value == prior.value
                         and intersection_area(hit.source_bounds, bounds) >= .85 * bounds[2] * bounds[3]
                         for hit in protected):
-                    # Exact shifted pixels and the same recognized IBAN validate
-                    # the small edge that the current OCR box may have missed.
+                    # Exact shifted pixels and the same recognized sensitive value validate
+                    # the small edge that the current OCR box may have missed after scrolling.
                     geometry = geometric_finding(scan.frame_id, bounds, prior.category, prior.basis,
                                                  prior.ocr_confidence)
                     span, = geometry.sources
@@ -1263,6 +1355,7 @@ class SafeFrameManager:
 
         yolo = scan.yolo
         yolo_hits = ()
+        relocated_qrs: set[int] = set()
         if self.yolo:
             try:
                 if (not isinstance(yolo, YoloResult) or yolo.error or yolo.frame_id != scan.frame_id
@@ -1278,6 +1371,20 @@ class SafeFrameManager:
                         continue
                     findings_from_yolo.append(geometric_finding(
                         scan.frame_id, hit.bounds, f"yolo:{hit.label}", YOLO_MODEL, hit.score))
+                previous = self._approved
+                if (not yolo.reused and previous is not None and previous.raw is not None
+                        and "qr_code" in self.policy.yolo_categories):
+                    current_qr = tuple(hit.bounds for hit in yolo.hits if hit.label == "qr_code")
+                    for prior in previous.protected:
+                        if prior.category != "yolo:qr_code" or any(
+                                contains(box, prior.source_bounds) for box in current_qr):
+                            continue
+                        box = track_scrolled_qr(previous.raw, scan.image, prior.source_bounds)
+                        if box is not None:
+                            relocated_qrs.add(id(prior))
+                            if not any(contains(current, box) for current in current_qr):
+                                findings_from_yolo.append(geometric_finding(
+                                    scan.frame_id, box, prior.category, YOLO_MODEL, prior.ocr_confidence))
                 yolo_hits = tuple(findings_from_yolo)
             except Exception:
                 _log.warning("YOLO görsel tespit doğrulaması başarısız (frame=%s)", scan.frame_id, exc_info=True)
@@ -1390,11 +1497,26 @@ class SafeFrameManager:
                         location_reused = tuple(reused.values())
                         unlocated = None
         if unlocated is not None:
-            self._coverage_diagnostic(scan, plan, protected, "value_location_unverified",
-                                      focus=unlocated.block.bounds, motion_validation="not_requested", accepted=False)
-            self._remember_coverage_retry(scan, plan, unlocated.block.bounds)
-            self.fail("Hassas değer konumu")
-            return False
+            if self._allow_unverified_guards:
+                if scan.regional:
+                    self._reject()
+                    return False
+                # Mask the full OCR block for any unlocated value instead of freezing the stream.
+                def _widen(hit: SensitiveFinding) -> SensitiveFinding:
+                    if not any(span.needs_location for span in hit.sources):
+                        return hit
+                    return replace(hit, sources=tuple(
+                        replace(span, value_box=span.block.bounds, needs_location=False)
+                        if span.needs_location else span for span in hit.sources))
+                findings = replace(findings, findings=tuple(_widen(hit) for hit in findings.findings))
+                protected = tuple(_widen(hit) for hit in protected)
+                unlocated = None
+            else:
+                self._coverage_diagnostic(scan, plan, protected, "value_location_unverified",
+                                          focus=unlocated.block.bounds, motion_validation="not_requested", accepted=False)
+                self._remember_coverage_retry(scan, plan, unlocated.block.bounds)
+                self.fail("Hassas değer konumu")
+                return False
         if plan is not None and plan.shift is not None:
             moved = self._moved_sources(scan.image, plan.shift)
             # Independent boxes can be carried when all of their source pixels and
@@ -1417,9 +1539,9 @@ class SafeFrameManager:
                         else (hit.source_bounds,))) for box in boxes)
                     for hit in protected)
                     for prior, boxes in moved):
-                self.fail("Taşınan hassas alan kapsamı")
                 self._coverage_diagnostic(scan, plan, protected, "shifted_source_uncovered",
                                           motion_validation="old_sources_mismatch" if moved is None else "shifted_masks_incomplete")
+                self._reject()
                 return False
         elif regions is not None and self._approved is not None and not clear_scene_return:
             ibans = tuple(hit for hit in protected if hit.category == Category.IBAN and hit.status == Status.VERIFIED)
@@ -1431,9 +1553,9 @@ class SafeFrameManager:
                                for span in (*prior.sources, *prior.label_sources) for region in regions)
                 if affected and not any(intersection_area(old.block.bounds, new.block.bounds)
                                         for old in prior.sources for hit in ibans for new in hit.sources):
-                    self.fail("IBAN kapsamı")
                     self._coverage_diagnostic(scan, plan, protected, "regional_iban_unverified",
                                               motion_validation="not_requested")
+                    self._reject()
                     return False
         carried_anchors = []
         coverage_anchors = ()
@@ -1451,14 +1573,27 @@ class SafeFrameManager:
                                       local_recovery=bool(coverage_anchors),
                                       recheck="context_attempt" if plan and plan.evidence else "context_available")
             if retained is None:
-                self.fail("Hassas alan kapsamı")
-                self._remember_coverage_retry(scan, plan, error.box)
-                return False
+                if scan.regional:
+                    # Escalate regional coverage miss directly to a full scan without flashing an error.
+                    self._reject()
+                    return False
+                if self._allow_unverified_guards:
+                    retained, coverage_anchors = self._fallback_carry_previous_masks(scan, protected)
+                else:
+                    self.fail("Hassas alan kapsamı")
+                    self._remember_coverage_retry(scan, plan, error.box)
+                    return False
         except (ValueError, cv2.error):
-            self.fail("Hassas alan kapsamı")
             self._force_full = True
             self._coverage_diagnostic(scan, plan, protected, "invalid_coverage_geometry", motion_validation="not_available")
-            return False
+            if scan.regional:
+                self._reject()
+                return False
+            if self._allow_unverified_guards:
+                retained, coverage_anchors = self._fallback_carry_previous_masks(scan, protected)
+            else:
+                self.fail("Hassas alan kapsamı")
+                return False
         try:
             retained, coverage_anchors, replacements = self._recheck_iban_guards(
                 scan, plan, protected, retained, coverage_anchors)
@@ -1481,10 +1616,11 @@ class SafeFrameManager:
         detection_done = perf_counter() if plan else None
 
         try:
-            transition_hits = () if clear_scene_return else self._screen_transition(scan, protected, plan)
+            transition_hits = (() if clear_scene_return
+                               else self._screen_transition(scan, protected, plan, frozenset(relocated_qrs)))
             # A verified account column may be visible up to the viewport edge
             # even when the OCR boxes start below the first clipped glyph.
-            edge_hits = tuple(hit for hit in _iban_viewport_edges(scan.frame_id, protected, scan.image)
+            edge_hits = tuple(hit for hit in _iban_viewport_edges(scan.frame_id, protected, scan.image, texts)
                               if self.policy.accepts(hit))
             render_hits = {}
             for hit, _ in coverage_anchors:
@@ -1615,8 +1751,7 @@ class SafeFrameManager:
         return snapshot
 
     def _can_compose_interim(self) -> bool:
-        return (not self._force_full and self.state not in (FrameState.FAILED, FrameState.STALE)
-                and self._failure is None)
+        return self.state != FrameState.FAILED and self._failure is None
 
     def _interim_enabled(self) -> bool:
         return bool(self.regional and self.regional.enabled and self.regional.motion and self._cache)

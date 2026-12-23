@@ -85,7 +85,8 @@ def test_cuda_provider_is_required_and_automatic_provider_fallback_is_disabled(p
         assert path == "test.onnx" and providers[0][0] == CUDA_PROVIDER
         return session
 
-    runtime = SimpleNamespace(InferenceSession=start)
+    runtime = SimpleNamespace(InferenceSession=start, SessionOptions=SimpleNamespace,
+                              GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99))
     if CUDA_PROVIDER in providers:
         assert _cuda_session(runtime, Path("test.onnx"), None) is session and disabled == [True]
     else:

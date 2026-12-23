@@ -21,7 +21,7 @@ from time import perf_counter
 
 import numpy as np
 from PySide6.QtCore import QProcess, QRect, QSignalBlocker, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImage, QKeyEvent, QPaintEvent, QPainter
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QKeyEvent, QPaintEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -232,6 +232,82 @@ class CameraControlPreview(CameraSafeSurface):
         super().__init__(allow_silhouette=True)
         self.setMinimumHeight(210)
         self.setAccessibleName("Güvenli kamera kontrol önizlemesi")
+        self._debug_enabled = False
+        self._debug_candidates: tuple = ()
+        self._debug_show_candidates = False
+        self._debug_hud_lines: tuple[str, ...] = ()
+
+    def set_debug_overlay(
+        self,
+        enabled: bool,
+        *,
+        candidates: tuple = (),
+        show_candidates: bool = False,
+        hud_lines: tuple[str, ...] = (),
+    ) -> None:
+        new_enabled = bool(enabled)
+        new_show = bool(new_enabled and show_candidates)
+        new_cands = tuple(candidates) if new_show else ()
+        new_hud = tuple(hud_lines) if new_enabled else ()
+        if (
+            new_enabled == self._debug_enabled
+            and new_show == self._debug_show_candidates
+            and new_cands == self._debug_candidates
+            and new_hud == self._debug_hud_lines
+        ):
+            return
+        self._debug_enabled = new_enabled
+        self._debug_show_candidates = new_show
+        self._debug_candidates = new_cands
+        self._debug_hud_lines = new_hud
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        if not self._debug_enabled:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setFont(QFont("Consolas", 9))
+        if self._debug_show_candidates and not self._image.isNull() and self._debug_candidates:
+            canvas = self.image_rect()
+            img_w, img_h = self._image.width(), self._image.height()
+            if canvas.width() > 0 and canvas.height() > 0 and img_w > 0 and img_h > 0:
+                sx = canvas.width() / img_w
+                sy = canvas.height() / img_h
+                fm = painter.fontMetrics()
+                for cand in self._debug_candidates:
+                    bx, by, bw, bh = cand.bounds
+                    rx = canvas.left() + int(round(bx * sx))
+                    ry = canvas.top() + int(round(by * sy))
+                    rw = max(2, int(round(bw * sx)))
+                    rh = max(2, int(round(bh * sy)))
+                    color = QColor("#38bdf8")
+                    painter.setPen(QPen(color, 1.5))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRect(rx, ry, rw, rh)
+                    tag = f"#{cand.candidate_id} · {cand.score:.2f} · {cand.area_px}px"
+                    tw = fm.horizontalAdvance(tag) + 6
+                    th = fm.height() + 2
+                    ty = max(canvas.top(), ry - th)
+                    painter.fillRect(rx, ty, tw, th, QColor(15, 13, 24, 210))
+                    painter.setPen(color)
+                    painter.drawText(rx + 3, ty + fm.ascent() + 1, tag)
+        if self._debug_hud_lines:
+            fm = painter.fontMetrics()
+            pad = 6
+            line_h = fm.height() + 2
+            box_w = max(fm.horizontalAdvance(line) for line in self._debug_hud_lines) + pad * 2
+            box_h = line_h * len(self._debug_hud_lines) + pad * 2 - 2
+            x0 = max(8, self.width() - box_w - 10)
+            y0 = 10
+            painter.setPen(QPen(QColor(56, 189, 248, 180), 1))
+            painter.setBrush(QColor(15, 13, 24, 215))
+            painter.drawRoundedRect(x0, y0, box_w, box_h, 5, 5)
+            painter.setPen(QColor("#bae6fd"))
+            for idx, line in enumerate(self._debug_hud_lines):
+                painter.drawText(x0 + pad, y0 + pad + fm.ascent() + idx * line_h, line)
+        painter.end()
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton or self._image.isNull():
@@ -273,6 +349,8 @@ class CameraControlTab(QWidget):
         self.presentation = CameraPresentationWindow()
         self._closing = False
         self._last_candidates_key: tuple[tuple[int, tuple[int, int, int, int], int], ...] = ()
+        self._debug_enabled = False
+        self._debug_options: dict[str, bool] = {}
 
         self.device_index = QSpinBox()
         self.device_index.setRange(0, 8)
@@ -290,47 +368,65 @@ class CameraControlTab(QWidget):
         self.stop_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaStop))
         self.stop_button.clicked.connect(self.stop_camera)
 
-        self.panic_button = QPushButton("Acil karart")
-        self.panic_button.setObjectName("panic")
-        self.panic_button.clicked.connect(self.panic)
+        self.mirror_button = QPushButton("⇄")
+        self.mirror_button.setObjectName("iconToggle")
+        self.mirror_button.setCheckable(True)
+        self.mirror_button.setFixedWidth(34)
+        self.mirror_button.setToolTip("Kamerayı yatay ters çevir (ayna)")
+        self.mirror_button.setAccessibleName("Kamera ayna modu")
+        self.mirror_button.toggled.connect(self._mirror_toggled)
 
         self.presentation_button = QPushButton("Önizleme penceresini aç")
         self.presentation_button.clicked.connect(self.toggle_presentation)
 
         self.candidate_combo = QComboBox()
         self.candidate_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.candidate_combo.setMinimumContentsLength(6)
+        self.candidate_combo.setMinimumContentsLength(8)
         self.candidate_combo.setAccessibleName("Kişi seçim listesi")
-        self.candidate_combo.addItem("Kişi adayı bekleniyor", None)
+        self.candidate_combo.setToolTip("Hedef kişi adayı")
+        self.candidate_combo.addItem("Kişi bekleniyor", None)
 
-        self.select_button = QPushButton("Hedefi seç")
+        self.select_button = QPushButton("Seç")
+        self.select_button.setToolTip("Seçili kişi adayını hedef olarak kilitle")
+        self.select_button.setAccessibleName("Hedefi seç")
         self.select_button.clicked.connect(self.select_selected_candidate)
 
-        self.reset_target_button = QPushButton("Hedefi sıfırla")
+        self.reset_target_button = QPushButton("Sıfırla")
+        self.reset_target_button.setToolTip("Seçili hedef kişiyi sıfırla")
+        self.reset_target_button.setAccessibleName("Hedefi sıfırla")
         self.reset_target_button.clicked.connect(self.reset_target)
 
         initial_view = self.worker.snapshot()
 
         self.censor_mode_combo = QComboBox()
+        self.censor_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.censor_mode_combo.setMinimumContentsLength(10)
         self.censor_mode_combo.setAccessibleName("Kamera gizleme modu")
-        self.censor_mode_combo.addItem("Yalnızca seçili kişiyi göster", True)
-        self.censor_mode_combo.addItem("Sadece diğer kişileri gizle", False)
+        self.censor_mode_combo.setToolTip("Gizleme modu")
+        self.censor_mode_combo.addItem("Sadece beni göster", True)
+        self.censor_mode_combo.addItem("Diğerlerini gizle", False)
         mode_idx = self.censor_mode_combo.findData(initial_view.mask_background)
         self.censor_mode_combo.setCurrentIndex(max(0, mode_idx))
         self.censor_mode_combo.currentIndexChanged.connect(self._privacy_options_changed)
 
         self.censor_style_combo = QComboBox()
+        self.censor_style_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.censor_style_combo.setMinimumContentsLength(8)
         self.censor_style_combo.setAccessibleName("Kamera sansür stili")
+        self.censor_style_combo.setToolTip("Sansür stili")
         self.censor_style_combo.addItem("Görünmezlik", "invisible")
-        self.censor_style_combo.addItem("Bulanıklaştır", "blur")
-        self.censor_style_combo.addItem("Pikselleştir", "pixelate")
+        self.censor_style_combo.addItem("Bulanık", "blur")
+        self.censor_style_combo.addItem("Piksel", "pixelate")
         self.censor_style_combo.addItem("Siyah", "solid")
         style_idx = self.censor_style_combo.findData(initial_view.censor_style)
         self.censor_style_combo.setCurrentIndex(max(0, style_idx))
         self.censor_style_combo.currentIndexChanged.connect(self._privacy_options_changed)
 
-        self.reset_bg_button = QPushButton("Arka planı sıfırla")
-        self.reset_bg_button.setToolTip("Görünmezlik modunda öğrenilen temiz oda arka planını sıfırlar.")
+        self.reset_bg_button = QPushButton("↻")
+        self.reset_bg_button.setObjectName("iconToggle")
+        self.reset_bg_button.setFixedWidth(34)
+        self.reset_bg_button.setToolTip("Görünmezlik modunda öğrenilen temiz oda arka planını sıfırla")
+        self.reset_bg_button.setAccessibleName("Arka planı sıfırla")
         self.reset_bg_button.clicked.connect(self._reset_clean_plate)
 
         self.virtual_camera_toggle = QCheckBox("Sanal kamera")
@@ -366,10 +462,6 @@ class CameraControlTab(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(9)
-        title_row = QHBoxLayout()
-        title_row.addWidget(_label("Kamera önizleme", "pageTitle"), 1)
-        title_row.addWidget(self.presentation_button)
-        root.addLayout(title_row)
 
         controls_row = QHBoxLayout()
         controls_row.setSpacing(8)
@@ -377,35 +469,30 @@ class CameraControlTab(QWidget):
         controls_row.addWidget(self.device_index)
         controls_row.addWidget(self.start_button)
         controls_row.addWidget(self.stop_button)
-        controls_row.addWidget(self.panic_button)
         controls_row.addStretch()
+        controls_row.addWidget(self.virtual_camera_toggle)
+        controls_row.addWidget(self.virtual_camera_setup)
+        controls_row.addWidget(self.mirror_button)
+        controls_row.addWidget(self.presentation_button)
         root.addLayout(controls_row)
 
-        selection_row = QHBoxLayout()
-        selection_row.setSpacing(8)
-        selection_row.addWidget(QLabel("Hedef kişi"))
-        selection_row.addWidget(self.candidate_combo, 1)
-        selection_row.addWidget(self.select_button)
-        selection_row.addWidget(self.reset_target_button)
-        root.addLayout(selection_row)
+        options_row = QHBoxLayout()
+        options_row.setSpacing(6)
+        options_row.addWidget(QLabel("Hedef"))
+        options_row.addWidget(self.candidate_combo, 1)
+        options_row.addWidget(self.select_button)
+        options_row.addWidget(self.reset_target_button)
+        options_row.addSpacing(4)
+        options_row.addWidget(QLabel("Mod"))
+        options_row.addWidget(self.censor_mode_combo, 1)
+        options_row.addSpacing(4)
+        options_row.addWidget(QLabel("Stil"))
+        options_row.addWidget(self.censor_style_combo, 1)
+        options_row.addWidget(self.reset_bg_button)
+        root.addLayout(options_row)
 
-        privacy_row = QHBoxLayout()
-        privacy_row.setSpacing(8)
-        privacy_row.addWidget(QLabel("Gizleme modu"))
-        privacy_row.addWidget(self.censor_mode_combo, 1)
-        root.addLayout(privacy_row)
-        style_row = QHBoxLayout()
-        style_row.addWidget(QLabel("Sansür stili"))
-        style_row.addWidget(self.censor_style_combo, 1)
-        style_row.addWidget(self.reset_bg_button)
-        root.addLayout(style_row)
-
-        virtual_row = QHBoxLayout()
-        virtual_row.setSpacing(8)
-        virtual_row.addWidget(self.virtual_camera_toggle)
-        virtual_row.addWidget(self.virtual_camera_setup)
-        virtual_row.addWidget(self.virtual_camera_status, 1)
-        root.addLayout(virtual_row)
+        self.virtual_camera_status.setVisible(False)
+        root.addWidget(self.virtual_camera_status)
         root.addWidget(self.virtual_camera_error)
 
         card = QFrame()
@@ -417,9 +504,23 @@ class CameraControlTab(QWidget):
         card_layout.addWidget(self.error_notice)
         card_layout.addWidget(self.control_preview, 1)
         card_layout.addWidget(self.preview_note)
+        self.debug_panel = _label("", "debugPanel")
+        self.debug_panel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.debug_panel.setVisible(False)
+        card_layout.addWidget(self.debug_panel)
         root.addWidget(card, 1)
 
         self.refresh()
+
+    def set_debug_options(self, enabled: bool, options: dict[str, bool] | None = None) -> None:
+        self._debug_enabled = bool(enabled)
+        self._debug_options = dict(options or {}) if self._debug_enabled else {}
+        if not self._debug_enabled:
+            self.debug_panel.setVisible(False)
+            self.debug_panel.setText("")
+            self.control_preview.set_debug_overlay(False)
+        else:
+            self.refresh()
 
     def _force_surfaces_opaque(self, generation: int, *, reason: str = "forced_black") -> None:
         self.presentation.force_opaque(generation)
@@ -451,6 +552,34 @@ class CameraControlTab(QWidget):
             self.virtual_camera_toggle.setChecked(vo.enabled)
         self.refresh()
         return vo
+
+    def _is_virtual_camera_installed(self, vo: VirtualCameraView) -> bool:
+        if vo.enabled:
+            return True
+        if vo.last_error:
+            return False
+        if find_spec("pyvirtualcam") is None:
+            return False
+        if sys.platform == "win32":
+            try:
+                import winreg
+
+                clsids = (
+                    "{A3FCE0F5-3493-419F-958A-ABA1250EC20B}",
+                    "{5C2CD55C-92AD-4999-8666-912BD3E70010}",
+                )
+                for root_key in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    for prefix in (r"SOFTWARE\Classes\CLSID", r"SOFTWARE\Classes\WOW6432Node\CLSID"):
+                        for clsid in clsids:
+                            try:
+                                with winreg.OpenKey(root_key, f"{prefix}\\{clsid}"):
+                                    return True
+                            except OSError:
+                                pass
+                return False
+            except Exception:
+                return True
+        return True
 
     def _show_virtual_camera_setup(self) -> None:
         if self._closing:
@@ -555,6 +684,11 @@ class CameraControlTab(QWidget):
         self.worker.reset_clean_plate()
         self.refresh()
 
+    def _mirror_toggled(self, checked: bool) -> None:
+        if self._closing:
+            return
+        self.worker.set_mirror(bool(checked))
+
     def select_selected_candidate(self) -> None:
         if self._closing:
             return
@@ -625,7 +759,7 @@ class CameraControlTab(QWidget):
         with QSignalBlocker(self.candidate_combo):
             self.candidate_combo.clear()
             if not candidates:
-                self.candidate_combo.addItem("Kişi adayı bekleniyor", None)
+                self.candidate_combo.addItem("Kişi bekleniyor", None)
             else:
                 for cand in candidates:
                     self.candidate_combo.addItem(f"Kişi {cand.candidate_id}", cand.candidate_id)
@@ -650,9 +784,12 @@ class CameraControlTab(QWidget):
             with QSignalBlocker(self.virtual_camera_toggle):
                 self.virtual_camera_toggle.setChecked(vo.enabled)
         if vo.enabled:
-            self.virtual_camera_status.setText("Açık · Karartıldı" if vo.showing_black else "Açık")
+            vc_status = "Açık · Karartıldı" if vo.showing_black else "Açık"
         else:
-            self.virtual_camera_status.setText(self._install_message or "Kapalı")
+            vc_status = self._install_message or "Kapalı"
+        self.virtual_camera_status.setText(vc_status)
+        self.virtual_camera_status.setVisible(bool(self._install_message))
+        self.virtual_camera_toggle.setToolTip(f"Sanal kamera çıkışı ({vc_status})")
         self.virtual_camera_error.setVisible(bool(vo.last_error) and not self._install_message)
         self.virtual_camera_error.setText(vo.last_error or "")
 
@@ -690,7 +827,6 @@ class CameraControlTab(QWidget):
         active = view.status in ("starting", "running")
         self.start_button.setEnabled(not active and not self._closing)
         self.stop_button.setEnabled(active and not self._closing)
-        self.panic_button.setEnabled(not self._closing)
         self.select_button.setEnabled(
             view.status == "running" and not view.target_selected and bool(view.candidates) and not self._closing
         )
@@ -706,7 +842,56 @@ class CameraControlTab(QWidget):
         self.device_index.setEnabled(not self._closing)
         installing = self._installer.state() != QProcess.ProcessState.NotRunning
         self.virtual_camera_toggle.setEnabled(not self._closing and not installing)
+        vc_installed = self._is_virtual_camera_installed(vo)
+        self.virtual_camera_setup.setVisible(not vc_installed)
         self.virtual_camera_setup.setEnabled(not self._closing and not installing and not vo.enabled)
+        self._update_debug_ui(view)
+
+    def _update_debug_ui(self, view: CameraSessionView) -> None:
+        if not self._debug_enabled:
+            if self.debug_panel.isVisible():
+                self.debug_panel.setVisible(False)
+                self.debug_panel.setText("")
+            self.control_preview.set_debug_overlay(False)
+            return
+        opts = self._debug_options
+        m = view.presentation.metrics
+        lines: list[str] = []
+        hud: list[str] = []
+        if opts.get("camera_timings", True):
+            lines.append(
+                f"Süreler: YOLO {m.yolo_ms:.1f} ms · Tracker {m.tracker_ms:.1f} ms · "
+                f"Maske {m.mask_ms:.1f} ms · Toplam {m.total_ms:.1f} ms · Backend: {m.tracker_backend}"
+            )
+            hud.append(f"YOLO {m.yolo_ms:.0f}ms | TRK {m.tracker_ms:.0f}ms | TOT {m.total_ms:.0f}ms")
+        if opts.get("camera_identity", True):
+            face_sim = f"{m.face_similarity * 100:.1f}%" if m.face_similarity is not None else "—"
+            enrolled = "Evet" if m.face_enrolled else "Hayır"
+            lines.append(
+                f"Kimlik: Yüz kayıt={enrolled} · Benzerlik={face_sim} · Skor={m.tracker_score:.2f} · "
+                f"Alan={m.target_area_px:,} px · Yabancı={m.bystander_count} · Öncelikli={m.priority_hit_count}"
+            )
+            hud.append(f"Yüz {face_sim} | Yabancı {m.bystander_count} | Skor {m.tracker_score:.2f}")
+        if opts.get("camera_cleanplate", True):
+            labels = ", ".join(view.presentation.protected_labels) if view.presentation.protected_labels else "yok"
+            lines.append(
+                f"Maskeleme: Oran={m.masked_ratio * 100:.1f}% · Temiz arka plan={view.clean_plate_coverage * 100:.1f}% · "
+                f"Stil={view.censor_style} · Etiketler=[{labels}]"
+            )
+        if opts.get("camera_frames", True):
+            fid = view.presentation.frame_id if view.presentation.frame_id is not None else "—"
+            lines.append(
+                f"Kareler: gen={view.generation} · id={fid} · işlenen={view.processed_frames} · "
+                f"düşen={view.dropped_frames} · bayat={view.stale_results_dropped} · sebep={view.presentation.reason}"
+            )
+        self.debug_panel.setText("\n".join(lines))
+        self.debug_panel.setVisible(bool(lines))
+        self.control_preview.set_debug_overlay(
+            True,
+            candidates=view.candidates,
+            show_candidates=bool(opts.get("camera_candidates", True)),
+            hud_lines=tuple(hud),
+        )
 
     def shutdown(self) -> None:
         self._closing = True
@@ -718,7 +903,7 @@ class CameraControlTab(QWidget):
             self.device_index,
             self.start_button,
             self.stop_button,
-            self.panic_button,
+            self.mirror_button,
             self.presentation_button,
             self.candidate_combo,
             self.select_button,

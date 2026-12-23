@@ -73,24 +73,38 @@ def _public_bank_labels(texts, findings):
     return tuple(public)
 
 
+_PARTIAL_IBAN = re.compile(r"TR[0-9]{2}(?:[ \t]+[A-Z0-9]{4}){3,5}(?:[ \t]+[A-Z0-9]{1,3})?")
+_STANDALONE_OCCLUDED_IBAN = re.compile(r"TR[0-9]{2}(?:[ \t-]+[0-9]{4}){3,5}(?:[ \t-]+[0-9]{1,3})?")
+
+
 def _partial_iban_rows(frame_id, texts, findings):
     verified = [hit for hit in findings if hit.category == Category.IBAN and valid_iban(hit.value)]
-    if len(verified) < 2:
-        return ()
     partial = []
     for text in texts:
         raw = text.text.strip().upper()
-        if text.confidence < .90 or not _PARTIAL_IBAN.fullmatch(raw):
-            continue
-        value = "".join(raw.split())
-        if len(value) >= 26 or not value[2:9].isdigit() or value[9] != "0":
+        if text.confidence < .50:
             continue
         x, y, width, height = text.bounds
         if any(intersection_area(text.bounds, hit.source_bounds) for hit in verified):
             continue
-        siblings = [hit for hit in verified if abs(hit.source_bounds[0] - x) <= height
-                    and height <= abs(hit.source_bounds[1] - y) <= 6 * height
-                    and 3 * hit.source_bounds[2] <= 4 * width]
+        # Standalone fail-closed protection for clearly grouped Turkish IBANs occluded by
+        # floating buttons/scrollbars or wrapped across lines (16+ digits in 4-digit groups).
+        if _STANDALONE_OCCLUDED_IBAN.fullmatch(raw):
+            value = re.sub(r"[\s-]+", "", raw)
+            if 16 <= len(value) < 26 and value[2:9].isdigit():
+                bounds = (x, y, width, height)
+                span = SourceSpan(text, 0, len(text.text), value_box=bounds)
+                partial.append(SensitiveFinding(frame_id, Category.IBAN, Status.SUSPECTED, _PARTIAL_IBAN_BASIS,
+                                                text.text, value, (span,), (), text.confidence, bounds, bounds))
+                continue
+        if len(verified) < 2 or not _PARTIAL_IBAN.fullmatch(raw):
+            continue
+        value = "".join(raw.split())
+        if len(value) >= 26 or not value[2:9].isdigit() or value[9] != "0":
+            continue
+        siblings = [hit for hit in verified if abs(hit.source_bounds[0] - x) <= max(16, height)
+                    and height <= abs(hit.source_bounds[1] - y) <= 8 * height
+                    and hit.source_bounds[2] <= 2 * width]
         if len({hit.value for hit in siblings}) < 2:
             continue
         right = max(x + width, *(hit.source_bounds[0] + hit.source_bounds[2] for hit in siblings))
@@ -107,12 +121,12 @@ def _iban_table_fragments(frame_id, texts, findings, size):
     fragments = []
     for text in texts:
         value = "".join(text.text.upper().split())
-        if text.confidence < .60 or not value or not value.isascii():
+        if text.confidence < .40 or not value or not value.isascii():
             continue
         x, y, w, h = text.bounds
-        column = [hit for hit in verified if abs(hit.source_bounds[0] - x) <= max(8, h // 2)
+        column = [hit for hit in verified if abs(hit.source_bounds[0] - x) <= max(16, h)
                   and abs(hit.source_bounds[1] - y) <= 28 * max(h, hit.sources[0].block.bounds[3])
-                  and 5 * hit.source_bounds[2] >= 4 * w]
+                  and 5 * hit.source_bounds[2] >= 3 * w]
         if len({hit.value for hit in column}) < 2:
             continue
         if any(intersection_area(text.bounds, span.bounds) >= .7 * w * h
@@ -121,8 +135,10 @@ def _iban_table_fragments(frame_id, texts, findings, size):
         if any(hit.basis == _PARTIAL_IBAN_BASIS and any(span.block is text for span in hit.sources)
                for hit in findings):
             continue
-        prefix = (text.confidence >= .78 and re.fullmatch(r"TR[0-9A-Z]{14,23}", value)
-                  and sum(c.isdigit() for c in value) >= len(value) - 5)
+        prefix = (text.confidence >= .40
+                  and (re.fullmatch(r"TR[0-9A-Z]{12,24}", value)
+                       or re.fullmatch(r"[A-Z]{2}[0-9]{2}[0-9A-Z]{10,28}", value))
+                  and sum(c.isdigit() for c in value) >= max(8, len(value) - 6))
         if text.confidence >= .90 and len(value) == 26 and re.fullmatch(r"TR[0-9A-Z]{24}", value):
             # A lone letter in an otherwise numeric account can be an OCR
             # substitution. Require both the verified column and a unique MOD-97 repair.
@@ -135,11 +151,11 @@ def _iban_table_fragments(frame_id, texts, findings, size):
                     value = repairs.pop()
                     prefix = True
         tail = False
-        if 1 <= len(value) <= 4 and re.fullmatch(r"[A-Z0-9]+", value) and any(c.isdigit() for c in value):
+        if text.confidence >= .60 and 1 <= len(value) <= 4 and re.fullmatch(r"[A-Z0-9]+", value) and any(c.isdigit() for c in value):
             # A short suffix belongs to an interrupted account row only when
             # aligned under its prefix or physically cut by the viewport.
-            tail = (any(re.fullmatch(r"TR[0-9A-Z]{17,23}", "".join(other.text.upper().split()))
-                        and abs(other.bounds[0] - x) <= max(8, h // 2)
+            tail = (any(re.fullmatch(r"[A-Z]{2}[0-9]{2}[0-9A-Z]{10,24}", "".join(other.text.upper().split()))
+                        and abs(other.bounds[0] - x) <= max(16, h)
                         and 0 < y - other.bounds[1] <= 2 * max(h, other.bounds[3])
                         and y >= other.bounds[1] + other.bounds[3] - 8 for other in texts)
                     or (re.fullmatch(r"[0-9OIL]+", value)
@@ -154,7 +170,7 @@ def _iban_table_fragments(frame_id, texts, findings, size):
     return tuple(fragments)
 
 
-def _iban_viewport_edges(frame_id, findings, image):
+def _iban_viewport_edges(frame_id, findings, image, texts=()):
     """Cover clipped glyphs missed entirely by OCR in a verified account column."""
     size = image.shape[1::-1]
     verified = [hit for hit in findings if hit.category == Category.IBAN and valid_iban(hit.value)
@@ -169,6 +185,47 @@ def _iban_viewport_edges(frame_id, findings, image):
     edge = min(22, max(8, line_height))
     left = max(0, x0 - 5)
     right = min(size[0], right + min(28, line_height))
+
+    # Reference background color & chroma from verified IBAN rows so browser chrome,
+    # address bars, bookmark bars (colorful favicons), and footers are never mistaken
+    # for clipped IBAN rows.
+    ref_bgs = []
+    ref_chromas = []
+    for hit in verified:
+        area = region_view(image, hit.source_bounds)
+        if area.size:
+            ref_bgs.append(np.median(area.reshape(-1, 3), axis=0))
+            ch = area.max(axis=2).astype(np.int16) - area.min(axis=2).astype(np.int16)
+            ref_chromas.append(int(np.percentile(ch, 98)))
+    ref_bg = np.median(ref_bgs, axis=0) if ref_bgs else None
+    ref_monochrome = bool(ref_chromas) and max(ref_chromas) < 35
+
+    ys = sorted(hit.source_bounds[1] for hit in verified)
+    gaps = [b - a for a, b in zip(ys, ys[1:]) if b - a > line_height]
+    row_pitch = float(np.median(gaps)) if gaps else float(3 * line_height)
+    max_vertical_reach = int(max(4 * line_height, min(10 * line_height, 2.2 * row_pitch)))
+
+    def _overlaps_known_non_iban_ocr(band_box) -> bool:
+        if not texts:
+            return False
+        bx, by, bw, bh = band_box
+        band_area = max(1, bw * bh)
+        covered_x = 0
+        for item in texts:
+            if item.confidence < 0.75:
+                continue
+            ix, iy, iw, ih = item.bounds
+            if iy + ih <= by or iy >= by + bh or ix + iw <= bx or ix >= bx + bw:
+                continue
+            # If OCR already read non-numeric UI/toolbar/heading text here, it is not a missed IBAN.
+            digits = sum(ch.isdigit() for ch in item.text)
+            if digits >= 6:
+                continue
+            ov_x = min(bx + bw, ix + iw) - max(bx, ix)
+            if ov_x > 0:
+                covered_x += ov_x
+        return covered_x >= 0.25 * bw or covered_x * bh >= 0.25 * band_area
+
     result = []
     # A browser's content boundary can fall anywhere inside a desktop capture.
     # Look for clipped long lines in the same column as three verified rows.
@@ -181,7 +238,7 @@ def _iban_viewport_edges(frame_id, findings, image):
             if not band.size or band.size > line_height:
                 continue
             y = int(band[0])
-            if min(abs(y - hit.source_bounds[1]) for hit in verified) > 10 * line_height:
+            if min(abs(y - hit.source_bounds[1]) for hit in verified) > max_vertical_reach:
                 continue
             columns = np.flatnonzero(edges[band].any(axis=0))
             if columns[0] > line_height:
@@ -191,6 +248,15 @@ def _iban_viewport_edges(frame_id, findings, image):
             sample = gray[band]
             if np.count_nonzero(sample == np.median(sample)) < .42 * sample.size:
                 continue
+            band_bgr = image[y:int(band[-1]) + 1, left:right]
+            if ref_bg is not None and band_bgr.size:
+                band_bg = np.median(band_bgr.reshape(-1, 3), axis=0)
+                if float(np.max(np.abs(band_bg - ref_bg))) > 22.0:
+                    continue
+            if ref_monochrome and band_bgr.size:
+                band_chroma = band_bgr.max(axis=2).astype(np.int16) - band_bgr.min(axis=2).astype(np.int16)
+                if int(np.count_nonzero(band_chroma > 45)) >= 10:
+                    continue
             if left >= 24:
                 gutter = image[y:int(band[-1])+1, left-24:left, 1].astype(np.int16)
                 if np.count_nonzero(np.abs(np.diff(gutter, axis=1)) >= 20) > 2 * len(band):
@@ -207,13 +273,23 @@ def _iban_viewport_edges(frame_id, findings, image):
                 continue
             width = int(columns[-1]) + 2 if wrapped else right - left
             bounds = clip((left, y, width, int(band[-1])-y+1), size, 2)
+            if bounds is None or _overlaps_known_non_iban_ocr(bounds):
+                continue
             result.append(geometric_finding(frame_id, bounds, Category.IBAN, _PARTIAL_IBAN_BASIS, 1.0))
     for top in (0, size[1] - edge):
+        if min(abs(top - hit.source_bounds[1]) for hit in verified) > max_vertical_reach:
+            continue
         box = (left, top, right - left, edge)
         area = region_view(image, box)
         background = np.median(area.reshape(-1, 3), axis=0).astype(np.uint8)
+        if ref_bg is not None and float(np.max(np.abs(background.astype(np.float32) - ref_bg))) > 22.0:
+            continue
         if np.count_nonzero(np.all(area == background, axis=2)) < .55 * area.shape[0] * area.shape[1]:
             continue
+        if ref_monochrome:
+            area_chroma = area.max(axis=2).astype(np.int16) - area.min(axis=2).astype(np.int16)
+            if int(np.count_nonzero(area_chroma > 45)) >= 10:
+                continue
         # Ignore horizontal table rules and empty bands. A clipped character
         # has both horizontal transitions and a contrasting ink colour.
         gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.int16)
@@ -224,6 +300,8 @@ def _iban_viewport_edges(frame_id, findings, image):
             continue
         bounds = (left, max(0, top + int(active[0]) - 2), right - left,
                   min(size[1] - top, int(active[-1]) + 3) - max(0, int(active[0]) - 2))
+        if _overlaps_known_non_iban_ocr(bounds):
+            continue
         # Keep this conservative edge strip separate from checksum-verified values.
         result.append(geometric_finding(frame_id, bounds, Category.IBAN, _PARTIAL_IBAN_BASIS, 1.0))
     return tuple(result)
@@ -443,18 +521,29 @@ def _recognized_replacement(prior: SensitiveFinding, scan: Scan, box: Rectangle,
         right, bottom = min(a + u, x + w), min(b + v, y + h)
         if left < right and top < bottom:
             new_value = "".join(char for char in block.text.casefold() if char.isalnum())
-            if (np.any(show[top-y:bottom-y, left-x:right-x])
-                    and any(old_value[i:i + 4] in new_value for i in range(len(old_value) - 3))):
-                return False
-            if len(new_value) >= 4:
-                recognized[top-y:bottom-y, left-x:right-x] = True
-    if not np.any(visible_ink) or np.any(visible_ink & ~recognized):
+            if not new_value:
+                continue
+            if np.any(show[top-y:bottom-y, left-x:right-x]):
+                if len(new_value) < 4 and new_value in old_value:
+                    return False
+                if len(new_value) >= 4 and any(old_value[i:i + 4] in new_value for i in range(len(old_value) - 3)):
+                    return False
+            if len(new_value) >= 2:
+                # Pad only benign replacement boxes by 2px so anti-aliased glyph edges are covered.
+                p_left, p_top = max(a - 2, x), max(b - 2, y)
+                p_right, p_bottom = min(a + u + 2, x + w), min(b + v + 2, y + h)
+                recognized[p_top-y:p_bottom-y, p_left-x:p_right-x] = True
+    if not np.any(visible_ink):
         return False
-    # OCR gives positive evidence of current content. Each visible component must
+    uncovered_ink = int(np.count_nonzero(visible_ink & ~recognized))
+    total_visible_ink = int(np.count_nonzero(visible_ink))
+    if uncovered_ink > 0 and uncovered_ink * 20 > total_visible_ink:
+        return False
+    # OCR gives positive evidence of current content. Each non-trivial visible component must
     # also change shape or position, even if the old value was recoloured.
-    count, components = cv2.connectedComponents(visible_ink.astype(np.uint8), connectivity=8)
+    count, components, stats, _ = cv2.connectedComponentsWithStats(visible_ink.astype(np.uint8), connectivity=8)
     changed = np.bincount(components[visible_ink & ~old_ink], minlength=count)
-    return bool(np.all(changed[1:] > 0))
+    return bool(all(changed[idx] > 0 or stats[idx, cv2.CC_STAT_AREA] <= 3 for idx in range(1, count)))
 
 
 def moved_label(prior: SensitiveFinding, shift: tuple[int, int]):

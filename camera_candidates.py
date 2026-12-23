@@ -491,7 +491,8 @@ class YoloInstancePersonTracker:
                     if len(persons) > 1 or (self._face_check_counter % max(1, self.config.face_verify_interval) == 0):
                         embeddings = self._face_verifier.extract_embeddings_for_persons(image, persons)
                         if chosen_idx in embeddings:
-                            sim = self._face_verifier.similarity(embeddings[chosen_idx])
+                            emb = embeddings[chosen_idx]
+                            sim = self._face_verifier.similarity(emb)
                             self.last_face_similarity = sim
                             if sim < self.config.face_veto_threshold:
                                 self.last_diagnostic_reason = "face_identity_mismatch"
@@ -504,6 +505,10 @@ class YoloInstancePersonTracker:
                                     backend=self.backend_name,
                                     real_model=self.is_real_model,
                                 )
+                            if len(persons) == 1:
+                                update_fn = getattr(self._face_verifier, "update_gallery", None)
+                                if callable(update_fn):
+                                    update_fn(emb)
             elif self._face_verifier.available and len(persons) == 1:
                 if self._face_verifier.enroll_from_mask(image, chosen_mask):
                     self.face_enrolled = True
@@ -871,7 +876,8 @@ class YoloInstancePersonTracker:
                     if len(persons) > 1 or (self._face_check_counter % max(1, self.config.face_verify_interval) == 0):
                         embeddings = self._face_verifier.extract_embeddings_for_persons(image, persons)
                         if chosen_idx in embeddings:
-                            sim = self._face_verifier.similarity(embeddings[chosen_idx])
+                            emb = embeddings[chosen_idx]
+                            sim = self._face_verifier.similarity(emb)
                             self.last_face_similarity = sim
                             if sim < self.config.face_veto_threshold:
                                 self.last_diagnostic_reason = "face_identity_mismatch"
@@ -884,6 +890,10 @@ class YoloInstancePersonTracker:
                                     backend=self.backend_name,
                                     real_model=self.is_real_model,
                                 )
+                            if len(persons) == 1:
+                                update_fn = getattr(self._face_verifier, "update_gallery", None)
+                                if callable(update_fn):
+                                    update_fn(emb)
             elif self._face_verifier.available and len(persons) == 1:
                 if self._face_verifier.enroll_from_mask(image, chosen_mask):
                     self.face_enrolled = True
@@ -1058,16 +1068,42 @@ class HybridYoloSam2Tracker:
                 return "area_change_trigger"
         return None
 
-    def _prompt_from_current_mask(self, mask: np.ndarray, size: tuple[int, int]) -> TrackerPrompt | None:
+    def _prompt_from_current_mask(
+        self,
+        mask: np.ndarray,
+        size: tuple[int, int],
+        *,
+        yolo_result: YoloResult | None = None,
+    ) -> TrackerPrompt | None:
         derived = _mask_to_prompt_box_and_point(mask)
         if derived is None:
             return None
         box_arr, point_arr, label_arr = derived
         x0, y0, x1, y1 = (int(v) for v in box_arr)
         box = (x0, y0, max(1, x1 - x0 + 1), max(1, y1 - y0 + 1))
-        pt = (int(point_arr[0, 0]), int(point_arr[0, 1]))
-        lbl = int(label_arr[0])
-        prompt = TrackerPrompt(box=box, points=(pt,), point_labels=(lbl,))
+        points: list[tuple[int, int]] = [(int(point_arr[0, 0]), int(point_arr[0, 1]))]
+        labels: list[int] = [int(label_arr[0])]
+        if yolo_result is not None:
+            neg_added = 0
+            for hit in yolo_result.hits:
+                if hit.label != "person" or hit.mask is None or hit.mask.shape != mask.shape:
+                    continue
+                if _mask_iou(hit.mask, mask) >= 0.45:
+                    continue
+                exclusive = hit.mask & ~mask
+                if int(np.count_nonzero(exclusive)) < 64:
+                    continue
+                neg_derived = _mask_to_prompt_box_and_point(exclusive)
+                if neg_derived is None:
+                    continue
+                neg_pt = (int(neg_derived[1][0, 0]), int(neg_derived[1][0, 1]))
+                if neg_pt not in points:
+                    points.append(neg_pt)
+                    labels.append(0)
+                    neg_added += 1
+                    if neg_added >= 3:
+                        break
+        prompt = TrackerPrompt(box=box, points=tuple(points), point_labels=tuple(labels))
         prompt.validate_for_size(size)
         return prompt
 
@@ -1102,11 +1138,12 @@ class HybridYoloSam2Tracker:
         *,
         reason: str,
         started: float,
+        yolo_result: YoloResult | None = None,
     ) -> TrackResult:
         assert self._sam2 is not None and primary_res.mask is not None
         self._last_attempt_frame_id = frame_id
         size = primary_res.size
-        yolo_prompt = self._prompt_from_current_mask(primary_res.mask, size)
+        yolo_prompt = self._prompt_from_current_mask(primary_res.mask, size, yolo_result=yolo_result)
         if yolo_prompt is None:
             self.last_diagnostic_reason = "refresh_prompt_failed"
             return TrackResult(
@@ -1234,7 +1271,7 @@ class HybridYoloSam2Tracker:
         reason = self._should_refresh(frame_id, is_enroll=True)
         if reason is not None:
             ref_res = self._run_controlled_sam2_refresh(
-                frame_id, image, primary_res, reason=reason, started=started
+                frame_id, image, primary_res, reason=reason, started=started, yolo_result=yolo_result
             )
             if ref_res.status == TrackStatus.TRACKED:
                 return ref_res
@@ -1280,7 +1317,7 @@ class HybridYoloSam2Tracker:
         reason = self._should_refresh(frame_id, is_enroll=False)
         if reason is not None:
             result = self._run_controlled_sam2_refresh(
-                frame_id, image, primary_res, reason=reason, started=started
+                frame_id, image, primary_res, reason=reason, started=started, yolo_result=yolo_result
             )
             if result.status == TrackStatus.TRACKED or not self.refresh_config.optional_refinement:
                 return result

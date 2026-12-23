@@ -39,16 +39,23 @@ def control_style(dark: bool) -> str:
         QLabel {{ color: {ink}; background: transparent; }}
         QLabel#title {{ color: #f8f2ff; font-size: 19px; font-weight: 700; letter-spacing: -0.5px; padding: 0 4px; }}
         QPushButton#sourceTab {{ min-width: 72px; font-weight: 600; }}
-        QPushButton#sourceTab:checked {{ background: {selected}; border-color: {accent}; color: {ink}; }}
+        QPushButton#sourceTab:checked, QPushButton#iconToggle:checked {{ background: {selected}; border-color: {accent}; color: {ink}; }}
+        QPushButton#iconToggle {{ min-width: 0px; padding: 4px 6px; font-size: 14px; font-weight: 600; }}
         QLabel#pageTitle {{ font-size: 23px; font-weight: 600; padding-bottom: 2px; }}
         QFrame#header {{ background: #261e38; border-bottom: 1px solid #3c3154; }}
         QLabel#muted {{ color: {muted}; font-size: 12px; }}
         QLabel#eyebrow, QLabel#metricCaption {{ color: {muted}; font-size: 10px; font-weight: 600; letter-spacing: 0.8px; }}
         QLabel#metricValue {{ font-size: 20px; font-weight: 600; }}
         QLabel#emptyPreview {{ color: #bcb4cc; font-size: 15px; background: transparent; }}
-        QLabel#status {{ color: {ink}; font-weight: 600; padding: 2px 0; }}
-        QLabel#analysisNotice {{ background: {notice_bg}; color: {notice_ink}; padding: 8px 10px;
+        QLabel#unmaskedWarning {{ background: {'rgba(21, 19, 32, 224)' if dark else 'rgba(255, 255, 255, 236)'};
+            color: {'#ff9eb0' if dark else '#a8324c'}; font-size: 11px; font-weight: 600; padding: 3px 10px;
+            border-radius: 11px; border: 1px solid {'rgba(217, 68, 92, 190)' if dark else 'rgba(168, 50, 76, 150)'}; }}
+        QLabel#status {{ color: {ink}; font-size: 12px; font-weight: 600; padding: 0; }}
+        QLabel#analysisNotice {{ background: {notice_bg}; color: {notice_ink}; font-size: 12px; padding: 4px 8px;
             border-left: 3px solid {notice_ink}; border-radius: 4px; }}
+        QLabel#debugPanel {{ background: {'#14111e' if dark else '#f6f3fa'}; color: {'#cbbdf0' if dark else '#372a57'};
+            border: 1px dashed {border}; border-radius: 5px; padding: 5px 8px;
+            font-family: "Consolas", "Cascadia Mono", monospace; font-size: 11px; }}
         QLabel#section {{ font-size: 14px; font-weight: 600; }}
         QFrame#monitor, QFrame#protectionCard {{ background: {panel}; border: 1px solid {border}; border-radius: 8px; }}
         QFrame#telemetry {{ border-top: 1px solid {border}; border-bottom: 1px solid {border}; background: transparent; }}

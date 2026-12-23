@@ -104,6 +104,7 @@ class CameraPrivacyConfig:
     bystander_hold_frames: int = 0
     bystander_hold_dilation: int = 0
     bystander_entry_dilation: int = 0
+    bystander_velocity_dilation_max: int = 0
     priority_hold_frames: int = 0
     feather: int = 0
     blur_ksize: int = 31
@@ -157,6 +158,7 @@ class CameraPrivacyConfig:
             ("bystander_hold_frames", self.bystander_hold_frames),
             ("bystander_hold_dilation", self.bystander_hold_dilation),
             ("bystander_entry_dilation", self.bystander_entry_dilation),
+            ("bystander_velocity_dilation_max", self.bystander_velocity_dilation_max),
             ("priority_hold_frames", self.priority_hold_frames),
             ("feather", self.feather),
             ("clean_plate_exclude_dilation", self.clean_plate_exclude_dilation),
@@ -314,6 +316,7 @@ class CameraPrivacySession:
         self._last_bystander_masks: tuple[np.ndarray, ...] = ()
         self._clean_plate: CleanPlateBackground | None = None
         self._last_confirmed_person: np.ndarray | None = None
+        self._last_confirmed_frame_id: int | None = None
         self._last_overlap_frame: int | None = None
         self._last_overlap_zone: np.ndarray | None = None
         self._room_reference: Image | None = None
@@ -341,6 +344,7 @@ class CameraPrivacySession:
 
     def _clear_transient_masks(self) -> None:
         self._last_confirmed_person = None
+        self._last_confirmed_frame_id = None
         self._last_overlap_frame = None
         self._last_overlap_zone = None
         self._room_reference = None
@@ -471,10 +475,16 @@ class CameraPrivacySession:
                 mask |= boxes_to_mask((hit.bounds,), self.size)
             elif hit.label == "person":
                 mask |= boxes_to_mask((hit.bounds,), self.size) if hold_with_boxes else _hit_mask(hit, self.size)
-        if self._last_confirmed_person is not None and (recent_overlap or not persons):
+        recent_target = (self._last_confirmed_frame_id is not None and
+                         0 < (frame_id - self._last_confirmed_frame_id) <= 2)
+        if self._last_confirmed_person is not None and (recent_overlap or (not persons and recent_target)):
             mask |= self._last_confirmed_person
-        for entry in (*self._held_bystanders, *self._held_priority):
-            mask |= entry.mask
+        for entry in self._held_bystanders:
+            if 0 < (frame_id - entry.seen_frame_id) <= self.config.bystander_hold_frames:
+                mask |= entry.mask
+        for entry in self._held_priority:
+            if 0 < (frame_id - entry.seen_frame_id) <= self.config.priority_hold_frames:
+                mask |= entry.mask
         if self._last_overlap_frame is not None and self._last_overlap_zone is not None:
             age = frame_id - self._last_overlap_frame
             if 0 <= age <= 6:
@@ -484,10 +494,45 @@ class CameraPrivacySession:
                     extension &= dilate_mask(changed, 8) | self._last_overlap_zone
                 mask |= extension
         if not mask.any():
-            return fallback
+            # Empty room verified by YOLO (zero persons, faces, priority items, and expired holds).
+            if self._clean_plate is not None and self._uses_invisibility():
+                self._clean_plate.update(image, mask)
+            output = image.copy(order="C")
+            output.setflags(write=False)
+            return replace(fallback, image=output, state=CameraFrameState.PROTECTED, opaque=False,
+                           metrics=replace(fallback.metrics, masked_ratio=0.0,
+                                           total_ms=(perf_counter() - timing["started"]) * 1000))
         mask = dilate_mask(mask, max(self.config.mask_dilation, self.config.priority_dilation) + 4)
+        eff_style = self.config.bystander_style or self.config.priority_style or self.config.style
         output = image.copy(order="C")
-        output[mask] = self.config.opaque_color
+        if eff_style == "invisible":
+            if self._clean_plate is None:
+                self._clean_plate = CleanPlateBackground(
+                    self.size,
+                    ema_alpha=self.config.clean_plate_alpha,
+                    inpaint_scale=self.config.clean_plate_inpaint_scale,
+                    inpaint_radius=self.config.clean_plate_inpaint_radius,
+                )
+            self._clean_plate.update(image, mask)
+            bg_plate = self._clean_plate.render_background(image, mask, occupied_mask=mask)
+            output = apply_pixel_mask(
+                output,
+                mask,
+                style="invisible",
+                background=bg_plate,
+                feather=self.config.feather,
+            )
+        elif eff_style in ("pixelate", "blur"):
+            output = apply_pixel_mask(
+                output,
+                mask,
+                style=eff_style,
+                blur_ksize=self.config.blur_ksize,
+                pixel_size=self.config.pixel_size,
+                feather=self.config.feather,
+            )
+        else:
+            output[mask] = self.config.opaque_color
         output.setflags(write=False)
         return replace(fallback, image=output, state=CameraFrameState.PROTECTED, opaque=False,
                        metrics=replace(fallback.metrics, masked_ratio=float(mask.mean()),
@@ -561,15 +606,22 @@ class CameraPrivacySession:
         tracker_ms = (perf_counter() - tracker_started) * 1000.0
 
         if self.config.localize_identity_hold and not self.config.mask_background and prompt is None:
-            people = tuple(hit.bounds for hit in yolo_result.hits if hit.label in ("person", "face"))
-            overlap = getattr(self._tracker, "last_overlap", False)
-            if overlap and people:
-                self._last_overlap_frame = frame_id
-                self._last_overlap_zone = boxes_to_mask(people, self.size)
-            recent_overlap = self._last_overlap_frame is not None and frame_id - self._last_overlap_frame <= 6
-            if overlap or recent_overlap:
-                return self._identity_hold(frame_id, image, yolo_result, started=started,
-                                           yolo_ms=yolo_ms, tracker_ms=tracker_ms)
+            track_confirmed = isinstance(track_result, TrackResult) and track_result.status == TrackStatus.TRACKED
+            if track_confirmed:
+                # Tracker already verified identity (biometric face check is enforced during overlap).
+                # Bystander masks still override allow_mask with strict priority in Step 4.
+                self._last_overlap_frame = None
+                self._last_overlap_zone = None
+            else:
+                people = tuple(hit.bounds for hit in yolo_result.hits if hit.label in ("person", "face"))
+                overlap = getattr(self._tracker, "last_overlap", False)
+                if overlap and people:
+                    self._last_overlap_frame = frame_id
+                    self._last_overlap_zone = boxes_to_mask(people, self.size)
+                recent_overlap = self._last_overlap_frame is not None and frame_id - self._last_overlap_frame <= 6
+                if overlap or recent_overlap:
+                    return self._identity_hold(frame_id, image, yolo_result, started=started,
+                                               yolo_ms=yolo_ms, tracker_ms=tracker_ms)
 
         track_ok, track_reason, allow_mask = validate_track_result(
             track_result,
@@ -688,6 +740,7 @@ class CameraPrivacySession:
         # Union raw masks per dilation radius before dilating once (bit-exact: dilate(A|B) == dilate(A)|dilate(B)).
         person_priority_raw: np.ndarray | None = None
         bystander_entry_raw: np.ndarray | None = None
+        bystander_velocity_raw: dict[int, np.ndarray] = {}
         object_priority_raw: np.ndarray | None = None
         selected_face_raw: np.ndarray | None = None
 
@@ -698,6 +751,12 @@ class CameraPrivacySession:
         ]
         if self._last_bystander_frame_id == frame_id - 1 and self._last_bystander_masks:
             prev_bystander_masks.extend(self._last_bystander_masks)
+        prev_bystander_centroids: list[tuple[float, float]] = []
+        if self.config.bystander_velocity_dilation_max > 0 and prev_bystander_masks:
+            for pm in prev_bystander_masks:
+                ys, xs = np.nonzero(pm)
+                if ys.size > 0:
+                    prev_bystander_centroids.append((float(xs.mean()), float(ys.mean())))
 
         current_bystander_masks: list[np.ndarray] = []
         current_selected_face_masks: list[np.ndarray] = []
@@ -736,10 +795,22 @@ class CameraPrivacySession:
                     bystander_entry_raw = entry_mask.copy()
                 else:
                     bystander_entry_raw |= entry_mask
-            elif person_priority_raw is None:
-                person_priority_raw = p_mask.copy()
             else:
-                person_priority_raw |= p_mask
+                vel_extra = 0
+                if prev_bystander_centroids:
+                    ys, xs = np.nonzero(p_mask)
+                    if ys.size > 0:
+                        cx, cy = float(xs.mean()), float(ys.mean())
+                        min_dist = min(((cx - px) ** 2 + (cy - py) ** 2) ** 0.5 for px, py in prev_bystander_centroids)
+                        if min_dist >= 12.0:
+                            vel_extra = min(self.config.bystander_velocity_dilation_max, int(min_dist // 6))
+                if vel_extra > 0:
+                    existing = bystander_velocity_raw.get(vel_extra)
+                    bystander_velocity_raw[vel_extra] = p_mask.copy() if existing is None else (existing | p_mask)
+                elif person_priority_raw is None:
+                    person_priority_raw = p_mask.copy()
+                else:
+                    person_priority_raw |= p_mask
             current_bystander_masks.append(p_mask)
             protected_labels.append("bystander:person")
 
@@ -911,6 +982,9 @@ class CameraPrivacySession:
         bystander_union: np.ndarray | None = None
         if person_priority_raw is not None:
             bystander_union = dilate_mask(person_priority_raw, self.config.mask_dilation)
+        for extra_radius, vel_mask in bystander_velocity_raw.items():
+            dilated_vel = dilate_mask(vel_mask, self.config.mask_dilation + extra_radius)
+            bystander_union = dilated_vel if bystander_union is None else (bystander_union | dilated_vel)
         if bystander_entry_raw is not None:
             dilated_entry = dilate_mask(
                 bystander_entry_raw,
@@ -1058,6 +1132,7 @@ class CameraPrivacySession:
             if self.config.localize_identity_hold and not self.config.mask_background:
                 self._room_reference = image.copy()
         self._last_confirmed_person = target_union_mask
+        self._last_confirmed_frame_id = frame_id
         self._unconfirmed_streak = 0
 
         metrics = CameraMetrics(
