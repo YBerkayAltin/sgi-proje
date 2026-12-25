@@ -74,7 +74,7 @@ def _public_bank_labels(texts, findings):
 
 
 _PARTIAL_IBAN = re.compile(r"TR[0-9]{2}(?:[ \t]+[A-Z0-9]{4}){3,5}(?:[ \t]+[A-Z0-9]{1,3})?")
-_STANDALONE_OCCLUDED_IBAN = re.compile(r"TR[0-9]{2}(?:[ \t-]+[0-9]{4}){3,5}(?:[ \t-]+[0-9]{1,3})?")
+_STANDALONE_OCCLUDED_IBAN = re.compile(r"TR[0-9]{2}(?:[ \t-]+[0-9]{4}){4,5}[ \t-]+[0-9]{1,3}")
 
 
 def _partial_iban_rows(frame_id, texts, findings):
@@ -87,31 +87,29 @@ def _partial_iban_rows(frame_id, texts, findings):
         x, y, width, height = text.bounds
         if any(intersection_area(text.bounds, hit.source_bounds) for hit in verified):
             continue
-        # Standalone fail-closed protection for clearly grouped Turkish IBANs occluded by
-        # floating buttons/scrollbars or wrapped across lines (16+ digits in 4-digit groups).
+        # 1. Corroborated IBAN column: expand mask to the full column width.
+        if len(verified) >= 2 and _PARTIAL_IBAN.fullmatch(raw):
+            value = "".join(raw.split())
+            if len(value) < 26 and value[2:9].isdigit() and value[9] == "0":
+                siblings = [hit for hit in verified if abs(hit.source_bounds[0] - x) <= max(16, height)
+                            and height <= abs(hit.source_bounds[1] - y) <= 8 * height
+                            and hit.source_bounds[2] <= 2 * width]
+                if len({hit.value for hit in siblings}) >= 2:
+                    right = max(x + width, *(hit.source_bounds[0] + hit.source_bounds[2] for hit in siblings))
+                    bounds = (x, y, right - x, height)
+                    span = SourceSpan(text, 0, len(text.text), value_box=bounds)
+                    partial.append(SensitiveFinding(frame_id, Category.IBAN, Status.SUSPECTED, _PARTIAL_IBAN_BASIS,
+                                                    text.text, value, (span,), (), text.confidence, bounds, bounds))
+                    continue
+        # 2. Standalone fail-closed protection when a floating icon/edge physically truncates
+        #    a grouped Turkish IBAN mid-group (e.g. "TR87 0001 5001 5804 8000 97").
         if _STANDALONE_OCCLUDED_IBAN.fullmatch(raw):
             value = re.sub(r"[\s-]+", "", raw)
-            if 16 <= len(value) < 26 and value[2:9].isdigit():
+            if 18 <= len(value) < 26 and value[2:9].isdigit():
                 bounds = (x, y, width, height)
                 span = SourceSpan(text, 0, len(text.text), value_box=bounds)
                 partial.append(SensitiveFinding(frame_id, Category.IBAN, Status.SUSPECTED, _PARTIAL_IBAN_BASIS,
                                                 text.text, value, (span,), (), text.confidence, bounds, bounds))
-                continue
-        if len(verified) < 2 or not _PARTIAL_IBAN.fullmatch(raw):
-            continue
-        value = "".join(raw.split())
-        if len(value) >= 26 or not value[2:9].isdigit() or value[9] != "0":
-            continue
-        siblings = [hit for hit in verified if abs(hit.source_bounds[0] - x) <= max(16, height)
-                    and height <= abs(hit.source_bounds[1] - y) <= 8 * height
-                    and hit.source_bounds[2] <= 2 * width]
-        if len({hit.value for hit in siblings}) < 2:
-            continue
-        right = max(x + width, *(hit.source_bounds[0] + hit.source_bounds[2] for hit in siblings))
-        bounds = (x, y, right - x, height)
-        span = SourceSpan(text, 0, len(text.text), value_box=bounds)
-        partial.append(SensitiveFinding(frame_id, Category.IBAN, Status.SUSPECTED, _PARTIAL_IBAN_BASIS,
-                                        text.text, value, (span,), (), text.confidence, bounds, bounds))
     return tuple(partial)
 
 
@@ -136,8 +134,8 @@ def _iban_table_fragments(frame_id, texts, findings, size):
                for hit in findings):
             continue
         prefix = (text.confidence >= .40
-                  and (re.fullmatch(r"TR[0-9A-Z]{12,24}", value)
-                       or re.fullmatch(r"[A-Z]{2}[0-9]{2}[0-9A-Z]{10,28}", value))
+                  and (re.fullmatch(r"TR[0-9A-Z]{12,23}", value)
+                       or (not value.startswith("TR") and re.fullmatch(r"[A-Z]{2}[0-9]{2}[0-9A-Z]{10,28}", value)))
                   and sum(c.isdigit() for c in value) >= max(8, len(value) - 6))
         if text.confidence >= .90 and len(value) == 26 and re.fullmatch(r"TR[0-9A-Z]{24}", value):
             # A lone letter in an otherwise numeric account can be an OCR

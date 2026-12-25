@@ -126,7 +126,7 @@ class Rehearsal:
     interruption: str | None = None
 
 
-INTERIM_MAX_LAG_S = 0.60
+INTERIM_MAX_LAG_S = 0.35
 
 
 def _images_differ(first: Image, second: Image) -> bool:
@@ -969,7 +969,7 @@ class CaptureSession:
                                     else:
                                         clear_interim(retry_latest=True, keep_displayed=bool(regional_scan))
                                         retry_at = captured + (0 if regional_scan else
-                                                               .15 if manager.retry_pending else .5)
+                                                               .05 if manager.retry_pending else .20)
                                         needs_scan = latest is not None
                             completed = poll_ocr(captured)
                             if completed is not None and pending is not None:
@@ -990,7 +990,7 @@ class CaptureSession:
                                     # a full scan next rather than waiting on the retired plan.
                                     clear_interim(retry_latest=True, keep_displayed=bool(matches and completed.regional))
                                     retry_at = captured + (0 if matches and completed.regional else
-                                                           .15 if matches and manager.retry_pending else .5)
+                                                           .05 if matches and manager.retry_pending else .20)
                                     needs_scan = latest is not None
                                 else:
                                     new_approval = True
@@ -1049,7 +1049,7 @@ class CaptureSession:
                                 ident = max(frame_id, submitted_id + 1)
                                 needs_scan = bool(plan and plan.reason in ("coverage_retry_wait", "coverage_retry_exhausted"))
                                 if needs_scan:
-                                    retry_at = captured + .15
+                                    retry_at = captured + .05
                                 if self._diagnostic and plan and plan.reason.startswith("coverage_"):
                                     held = manager.approved
                                     self._diagnostic("retry", frame_id=ident, approved_id=held.frame_id if held else None,
@@ -1078,7 +1078,7 @@ class CaptureSession:
                                         manager.fail("OCR")
                                         clear_interim()
                                         needs_scan = True
-                                        retry_at = captured + .5
+                                        retry_at = captured + .20
                             del completed
                             del frame
 

@@ -235,6 +235,9 @@ class ControlWindow(QWidget):
         self.preview_empty = label("Önizleme bekleniyor", "emptyPreview")
         self.preview_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty.addWidget(self.preview_empty)
+        self.preview_open_button = button("Önizlemeyi aç", self._toggle_preview)
+        self.preview_open_button.setVisible(False)
+        empty.addWidget(self.preview_open_button, 0, Qt.AlignmentFlag.AlignCenter)
         empty.addStretch()
         self._mask_detail = ""
         self.preview_note = label("", "status")
@@ -324,6 +327,9 @@ class ControlWindow(QWidget):
         heading.addStretch()
         heading.addWidget(profile_label)
         heading.addWidget(self.profile)
+        self.preview_toggle = button("Önizlemeyi kapat", self._toggle_preview, "quiet")
+        self.preview_toggle.setToolTip("Tam ekran yakalamada kontrol panelinin çakışmasını önlemek için canlı önizlemeyi kapatıp açın.")
+        heading.addWidget(self.preview_toggle)
         self.details_button = button("Ayrıntılar →", lambda: self.tabs.setCurrentIndex(3), "quiet")
         heading.addWidget(self.details_button)
         preview.addLayout(heading)
@@ -1129,6 +1135,9 @@ class ControlWindow(QWidget):
         self._mask_detail = " / ".join(dict.fromkeys(descriptions))
         self.refresh()
 
+    def _toggle_preview(self):
+        self.preview_enabled.setChecked(not self.preview_enabled.isChecked())
+
     def _blank_preview(self):
         self._mask_detail = ""
         self.preview.present(None)
@@ -1137,9 +1146,11 @@ class ControlWindow(QWidget):
             self._preview_registered = False
 
     def _render_preview(self, view):
-        selected = (self.tabs.currentIndex() == 0
-                    and self.preview_enabled.isChecked())
-        self.preview.setVisible(selected)
+        preview_on = self.preview_enabled.isChecked()
+        self.preview_toggle.setText("Önizlemeyi kapat" if preview_on else "Önizlemeyi aç")
+        on_overview = self.tabs.currentIndex() == 0
+        selected = on_overview and preview_on
+        self.preview.setVisible(on_overview)
         if not self.running and self.hold is None:
             choice = self.source.currentData()
             want_idle = selected and self.isVisible() and not self.isMinimized() and choice is not None
@@ -1156,8 +1167,8 @@ class ControlWindow(QWidget):
             else:
                 self._blank_preview()
             self.preview_warning.setVisible(show_idle)
-            if not self.preview_enabled.isChecked():
-                note = "Önizlemeyi Ayarlar’dan açabilirsiniz."
+            if not preview_on:
+                note = "Canlı önizleme kapalı · Kontrol paneli yakalamayı engellemez."
             elif overlap:
                 note = "Canlı önizleme için kontrol penceresini yakalama alanı dışına taşıyın."
             elif show_idle:
@@ -1165,7 +1176,8 @@ class ControlWindow(QWidget):
             else:
                 note = ""
             self.preview_note.setText(note)
-            self.preview_empty.setVisible(not show_idle)
+            self.preview_open_button.setVisible(not preview_on)
+            self.preview_empty.setVisible(preview_on and not show_idle)
             empty_text = ("Önizleme yakalama alanında" if overlap else
                           STATUS.get(idle.status, "Önizleme bekleniyor")
                           if idle.status in ("window_lost", "window_hidden") else "Önizleme bekleniyor")
@@ -1196,8 +1208,8 @@ class ControlWindow(QWidget):
             self._blank_preview()
         if self._edit_index is not None:
             note = "Alanı sürükleyerek seçin, ardından Devam et’e tıklayın."
-        elif not self.preview_enabled.isChecked():
-            note = "Önizlemeyi Ayarlar’dan açabilirsiniz."
+        elif not preview_on:
+            note = "Canlı önizleme kapalı · Kontrol paneli yakalamayı engellemez."
         elif self.hold == "panic":
             note = "Acil karartma aktif · Devam et düğmesine kadar paylaşım siyah kalır."
         elif overlap:
@@ -1207,7 +1219,8 @@ class ControlWindow(QWidget):
         if self._mask_detail and self._edit_index is None and allowed:
             note = self._mask_detail
         self.preview_note.setText(note)
-        self.preview_empty.setVisible(not allowed)
+        self.preview_open_button.setVisible(not preview_on)
+        self.preview_empty.setVisible(preview_on and not allowed)
         self.preview_empty.setText("Önizleme yakalama alanında" if overlap else
                                    "Paylaşım karartıldı" if self.hold == "panic" else "Önizleme bekleniyor")
         editable = has_frame and selected and self.running and not recovering

@@ -1072,3 +1072,33 @@ def test_real_gui_session_qr_protection_end_to_end_offscreen(qt, monkeypatch):
         session.shutdown()
         session.join()
         window.close()
+
+
+def test_preview_toggle_unregisters_preview_handle(control, qt, monkeypatch):
+    window, session = control
+    active = source()
+    monkeypatch.setattr("gui.share_overlaps", lambda *_: False)
+    window.start_capture()
+    first = approve(SafeFrameManager(active), mask=False)
+    session.view = SessionView(first, status="running", source=active)
+    window.refresh()
+    assert window.preview_enabled.isChecked()
+    assert window.preview_toggle.text() == "Önizlemeyi kapat"
+    assert window.preview.isVisible()
+    assert session.preview_handle == int(window.winId())
+
+    window.preview_toggle.click()
+    window.refresh()
+    assert not window.preview_enabled.isChecked()
+    assert window.preview_toggle.text() == "Önizlemeyi aç"
+    assert window.preview.isVisible() and window.preview._image.isNull()
+    assert not window.preview_empty.isVisible()
+    assert window.preview_open_button.isVisible() and window.preview_open_button.text() == "Önizlemeyi aç"
+    assert session.preview_handle is None
+
+    window.preview_open_button.click()
+    window.refresh()
+    assert window.preview_enabled.isChecked()
+    assert window.preview_toggle.text() == "Önizlemeyi kapat"
+    assert window.preview.isVisible() and not window.preview_open_button.isVisible()
+    assert session.preview_handle == int(window.winId())

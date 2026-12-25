@@ -335,7 +335,7 @@ class SafeFrameManager:
         if (retry is None and not decision.evidence and (decision.regions is None or decision.reason == "unchanged")
                 and self._approved is not None and self._approved.coverage_anchors
                 and (decision.reason != "unchanged" or self._approved.metrics.reason != "iban_guard_recheck")
-                and now - self._last_guard_recheck >= 1
+                and now - self._last_guard_recheck >= 1.8
                 and all(hit.category == Category.IBAN for hit in self._approved.protected)):
             decision = Plan(None, "iban_guard_recheck", evidence=self._scene_regions())
         compared_at = perf_counter()

@@ -11,10 +11,10 @@ from sensitive import clip, cover, intersection_area
 
 @dataclass(frozen=True)
 class RegionalConfig:
-    context: int = 48
+    context: int = 32
     full_interval: float = 30.0
     max_regions: int = 8
-    max_area: float = 0.40
+    max_area: float = 0.50
     kernel: int = 5
     enabled: bool = True
     motion: bool = False
